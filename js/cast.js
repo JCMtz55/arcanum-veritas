@@ -18,7 +18,18 @@ let CAST = { mine: [], roster: [], from: null, chosen: new Set(), busy: false };
 
 // Supportive, with something to actually hand over, on a deployment that has sheets behind it.
 function castable() {
-  return !!API && state.compType === "supportive" && (state.benefits || []).length > 0;
+  return castShown() && (state.benefits || []).length > 0;
+}
+
+// Whether the card SAYS anything about casting at all. A Supportive seal on a deployment with
+// sheets behind it always does — even with nothing written in "What it grants" yet.
+//
+// This used to be the same test as castable(), and that was the bug (Juan, 2026-11-28): a seal with
+// no benefits simply grew no button, so the one thing standing between you and casting was the one
+// thing the card never mentioned. A control that is missing teaches nothing; a control that is
+// there and says why it cannot be pressed teaches the rule in one line.
+function castShown() {
+  return !!API && state.compType === "supportive";
 }
 
 // The Ring's own cap. `says` is the bare number for a counter — "1 of 2" — and `blurb` is the
@@ -44,10 +55,20 @@ function castTargetCap() {
 }
 
 // The button, appended to the seal card by buildPlayCardHTML.
+//
+// Two readings, never none: with benefits written it casts, and without them it stands there dimmed
+// and says what is missing. The hint names the composer's own block — "What it grants" — because a
+// refusal that does not say where to go is only a refusal.
 function castSection() {
-  if (!castable()) return "";
+  if (!castShown()) return "";
   const cap = castTargetCap();
   const n = (state.benefits || []).length;
+  if (!n)
+    return `<div class="c-cast">
+      <button class="c-castb off" disabled
+        title="A cast hands over what the seal grants, and this one grants nothing yet">Cast To Ally</button>
+      <span class="c-casth">Nothing to hand over yet — write it under <b>What it grants</b>, above,
+        and this casts at ${esc(cap.blurb || "the table")}.</span></div>`;
   return `<div class="c-cast">
     <button class="c-castb" onclick="openCast()">Cast To Ally</button>
     <span class="c-casth">${n} benefit${n === 1 ? "" : "s"} · ${esc(cap.blurb)}</span></div>`;

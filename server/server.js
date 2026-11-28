@@ -240,6 +240,36 @@ function failed(key) {
   const f = FAILS.get(key) || { n: 0, since: Date.now() };
   f.n++; FAILS.set(key, f);
 }
+// The counter is keyed per address AND name, which is right for refusing a guesser but wrong for
+// answering "is this player locked out?" — they may be locked on their phone and fine on the
+// laptop. These three read and clear the name across every address that has tried it. `since` is
+// the FIRST wrong guess, so a window that has run out is dropped here exactly as throttled()
+// drops it.
+function failsFor(username) {
+  const suffix = `|${username}`, out = [];
+  for (const [key, f] of [...FAILS]) {
+    if (!key.endsWith(suffix)) continue;
+    if (Date.now() - f.since > FAIL_WINDOW) FAILS.delete(key);
+    else out.push(f);
+  }
+  return out;
+}
+// What the Admin page says about an account, and what its Unlock button is for. The worst address
+// is the one that matters: it is the one being refused.
+function lockState(username) {
+  const worst = failsFor(username).reduce((a, f) => (f.n > a.n ? f : a), { n: 0, since: 0 });
+  return {
+    attempts: worst.n, max: FAIL_MAX, locked: worst.n >= FAIL_MAX,
+    // When it would let them in again on its own, so the DM can decide not to bother.
+    retryAt: worst.n >= FAIL_MAX ? new Date(worst.since + FAIL_WINDOW).toISOString() : null,
+  };
+}
+function clearFails(username) {
+  const suffix = `|${username}`;
+  let n = 0;
+  for (const key of [...FAILS.keys()]) if (key.endsWith(suffix)) { FAILS.delete(key); n++; }
+  return n;
+}
 
 const USERNAME = /^[a-z0-9_-]{2,32}$/;
 function badPassword(p) { return typeof p !== "string" || p.length < 8 || p.length > 200; }
@@ -1077,6 +1107,9 @@ async function adminUsers() {
   const swornOf = id => { try { return JSON.parse(choices.find(c => c.user_id === id)?.sworn || "[]"); } catch (e) { return []; } };
   return users.map(u => ({
     ...publicUser(u), hasPassword: u.has_password, paragon: !!u.paragon,
+    // The sign-in lockout as this process holds it — in memory, so it is whatever the server has
+    // counted since it last started. The Account tab reads it and offers the unlock.
+    lock: lockState(u.username),
     // Which Grimm the DM assigned them, or null for unassigned — the Admin page falls back to the
     // old name match when it is null, and says plainly which of the two it is looking at.
     grimmId: u.grimm_id || null,
@@ -1378,6 +1411,17 @@ admin.patch("/users/:id", async (req, res) => {
     await db.query("UPDATE users SET display_name = $1 WHERE id = $2", [name, req.target.id]);
   }
   res.json({ ok: true });
+});
+
+// ── Admin: let a locked-out player try again.
+// Eight wrong passwords from one address in fifteen minutes and /api/login stops answering that
+// name from it. That is the right answer to someone guessing and the wrong answer to a player who
+// mistyped their way past the limit five minutes before the session, whose only way back in is to
+// wait the window out. This forgets the wrong guesses on every address at once. It does not touch
+// the password: if they have forgotten it, set a new one instead.
+admin.post("/users/:id/unlock", async (req, res) => {
+  const cleared = clearFails(req.target.username);
+  res.json({ ok: true, cleared, lock: lockState(req.target.username) });
 });
 
 admin.delete("/users/:id", async (req, res) => {

@@ -392,7 +392,12 @@ i.dom-cosmical{color:var(--d-cosmical)}
   font-size:12.5px;font-weight:600;color:var(--bone);
   border:1px solid var(--brass);background:rgba(176,136,66,.16)}
 .c-castb:hover{border-color:#d2a558;background:rgba(176,136,66,.28)}
+/* Supportive, but nothing written under "What it grants" yet. The control stays on the card and
+   goes quiet rather than disappearing: a missing button says nothing, a dimmed one says why. */
+.c-castb.off{cursor:default;color:var(--mute);border-color:var(--line);background:transparent}
+.c-castb.off:hover{border-color:var(--line);background:transparent}
 .c-casth{font-family:var(--sans);font-size:11px;color:var(--mute)}
+.c-casth b{color:var(--bone2);font-weight:600}
 .raw{white-space:pre-wrap;font-family:var(--sans);font-size:12px;line-height:1.6;color:var(--bone2);padding:16px}
 
 /* rules drawer */
