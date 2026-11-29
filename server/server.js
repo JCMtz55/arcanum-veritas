@@ -3490,14 +3490,65 @@ function initPlayerView(state, party, libArt = new Map()) {
 // its own route rather than riding in a payload the board polls every four seconds.
 // See `/api/initiative/conditions`.
 
+// ── Has anything the board draws changed? ──────────────────
+// The board used to find out that a player had taken damage by asking for the WHOLE board — the
+// party with every card on it, the fight, the campaign's lists — every four seconds, and only every
+// twelfth second out of combat. Which is why a number on this screen could sit wrong for ten
+// seconds while the player who changed it watched it not move.
+//
+// This is the cheap question instead: one row of counters, a few dozen bytes, asked about once a
+// second. Nothing is fetched unless one of them moved.
+//
+// WHAT IS IN IT, and why each one: `version` is bumped by every write to a character — the player's
+// own save, the board's vitals route, a condition landing — so the SUM of them across the table is
+// a stamp that changes whenever any sheet does, and the count catches a character created or
+// archived. The effects table has no `updated_at`, so its highest id and the number still open
+// stand in: granting one raises the id, ending or dismissing one lowers the count. The unlock rows
+// are what the card's "may become 13" is drawn from. The Grimm Slots, the splash art and the fight
+// itself keep their own `updated_at`.
+//
+// It is NOT a hash of the party payload: that would mean building the payload to decide whether to
+// send it, which is the work this exists to avoid.
+async function boardRev() {
+  const { rows } = await db.query(`
+    SELECT
+      (SELECT coalesce(sum(version), 0) FROM characters WHERE archived = false)        AS cv,
+      (SELECT count(*) FROM characters WHERE archived = false)                         AS cn,
+      (SELECT coalesce(max(id), 0) FROM character_effects)                             AS fx,
+      (SELECT count(*) FROM character_effects
+         WHERE ended_at IS NULL AND dismissed_at IS NULL AND applied_at IS NULL)       AS fo,
+      (SELECT coalesce(max(id), 0) FROM character_unlocks WHERE consumed_at IS NULL)   AS uk,
+      (SELECT count(*) FROM character_unlocks WHERE consumed_at IS NULL)               AS un,
+      -- Seconds with their fraction, NOT the timestamp itself: a driver hands a timestamp back as a
+      -- Date, which rounds to the millisecond, and two writes inside one millisecond would then
+      -- read as no change at all. The epoch keeps the microseconds the database kept.
+      (SELECT coalesce(extract(epoch FROM max(updated_at)), 0) FROM grimm_live)         AS gl,
+      (SELECT coalesce(extract(epoch FROM max(updated_at)), 0) FROM character_art)      AS ar,
+      (SELECT coalesce(extract(epoch FROM max(updated_at)), 0) FROM init_state)         AS st`);
+  const r = rows[0] || {};
+  return [r.cv, r.cn, r.fx, r.fo, r.uk, r.un, r.gl, r.ar, r.st].join("|");
+}
+
+// Asked by the DM's board and by the room's screen alike, about once a second. A player may ask:
+// the answer is nine numbers about the table as a whole and tells them nothing they are not already
+// shown — and the room's screen is the page that most needs to stop being a second behind.
+app.get("/api/initiative/rev", requireUser, async (req, res) => {
+  res.json({ rev: await boardRev() });
+});
+
 app.get("/api/initiative", requireUser, async (req, res) => {
+  // The stamp is taken FIRST, before a word of the board is read, and sent back with it. A write
+  // that lands in between then leaves the page holding a stamp older than its data, which costs one
+  // extra fetch a second later; taken the other way round it would leave the page holding a stamp
+  // NEWER than its data, and the change would never be asked for again. See boardRev.
+  const rev = await boardRev();
   const state = await loadInit();
   // `?view=1` asks for the room's face. A player is given it whether they ask or not; the DM asks
   // for it when they open the second screen, and is given THE SAME ONE — so the preview on their
   // laptop is the television, not a drawing of it.
   if (req.user.role !== "dm" || req.query.view === "1") {
     const party = state.combatants.some(c => c.kind === "pc") ? await partyBoard() : [];
-    return res.json({ role: req.user.role === "dm" ? "dm" : "player", asRoom: true,
+    return res.json({ role: req.user.role === "dm" ? "dm" : "player", asRoom: true, rev,
                       view: initPlayerView(state, party, await libArtFor(state)) });
   }
   const party = await partyBoard();
@@ -3507,7 +3558,7 @@ app.get("/api/initiative", requireUser, async (req, res) => {
   // is sent one resolved list instead, because the merging is where the withholding happens and
   // that must not be a thing a browser is trusted to do.
   res.json({
-    role: "dm", state, party,
+    role: "dm", state, party, rev,
     // The campaign's own lists, served rather than typed into the page: the Vile Emotions are
     // Vileness.md's twenty-four and the grades are Nightmares.md's, and a second copy in a browser
     // would be wrong the first time either note changes.
