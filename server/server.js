@@ -2600,6 +2600,10 @@ app.get("/api/mod-targets", requireUser, (req, res) => res.json({
   targets: targets.MOD_TARGETS,
   rounds: targets.BENEFIT_ROUNDS,
   max: targets.BENEFITS_MAX,
+  // How big one amount may be. Served for the same reason as everything else here: the builder and
+  // the Admin board are plain scripts, and a number typed into either of them is refused by
+  // `cleanBenefit` if the two disagree.
+  amountMax: targets.MOD_AMOUNT_MAX,
   // Everything else a benefit may be, and the vocabulary each kind picks from. Served for the same
   // reason the targets are: the builder cannot import the engine, and a hand-copied list of damage
   // types is how a seal ends up granting resistance to something that does not exist.
@@ -3001,7 +3005,7 @@ function cleanCondEffects(list) {
     if (!MOD_TARGET_SET.has(target)) return null;
     // Advantage has no amount — the second d20 is the amount.
     if (kind !== "modifier") return { kind, target };
-    const amount = iNum(e?.amount, -30, 30, 0);
+    const amount = iNum(e?.amount, -targets.MOD_AMOUNT_MAX, targets.MOD_AMOUNT_MAX, 0);
     return amount ? { kind, target, amount } : null;
   }).filter(Boolean);
 }

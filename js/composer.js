@@ -252,7 +252,7 @@ function benefitsBlock(coreCog, tier) {
         <select class="search ben-f" onchange="setBenefit(${i},'from',this.value)">${
           derives.map(d => `<option value="${d.id}"${d.id === (x.from || "") ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select>
         ${flat
-          ? `<input class="search ben-a" type="number" min="-30" max="30" value="${Number(x.amount) || 0}"
+          ? `<input class="search ben-a" type="number" min="${-benAmountMax()}" max="${benAmountMax()}" value="${Number(x.amount) || 0}"
                aria-label="How much" onchange="setBenefit(${i},'amount',this.value)">`
           : `<select class="search ben-a" aria-label="How many times" onchange="setBenefit(${i},'times',this.value)">${
               [[0.5, "half of it"], [1, "just it"], [2, "twice it"], [3, "three times it"]].map(([v, n]) =>
@@ -285,6 +285,10 @@ function benefitsBlock(coreCog, tier) {
 
 const ABIL_LONG = { str: "Strength", dex: "Dexterity", con: "Constitution",
   int: "Intelligence", wis: "Wisdom", cha: "Charisma", dream: "Dream" };
+
+// How big one amount may be, as the engine says it over `/api/mod-targets`. The fallback is the
+// same SMALLINT ceiling the engine names; it only matters for the instant before the menu lands.
+const benAmountMax = () => Number(state.benefitMenu?.amountMax) || 32767;
 
 function addBenefit() {
   const M = state.benefitMenu;
@@ -407,7 +411,7 @@ function mechBenefits(mech, rounds) {
 
   for (const [key, target] of MECH_MODS) {
     const n = Math.trunc(Number(buff[key]));
-    if (Number.isFinite(n) && n !== 0 && Math.abs(n) <= 30)
+    if (Number.isFinite(n) && n !== 0 && Math.abs(n) <= benAmountMax())
       out.push({ kind: "modifier", target, amount: n, rounds, note: "", auto: true });
   }
 
@@ -490,8 +494,10 @@ function setBenefit(i, key, value) {
     // the row cannot keep a field that no longer means anything — a `target` left on a heal would
     // be invisible here and refused by the server.
     x = { ...blankOfKind(value, state.benefitMenu), note: x.note || "" };
-  } else if (key === "amount") x.amount = Math.max(-30, Math.min(30, Math.trunc(Number(value) || 0)));
-  else if (key === "n") x.n = Math.max(1, Math.min(3, Math.trunc(Number(value) || 1)));
+  } else if (key === "amount") {
+    const cap = benAmountMax();
+    x.amount = Math.max(-cap, Math.min(cap, Math.trunc(Number(value) || 0)));
+  } else if (key === "n") x.n = Math.max(1, Math.min(3, Math.trunc(Number(value) || 1)));
   else if (key === "times") x.times = Number(value) || 1;
   else if (key === "rounds") x.rounds = value === "" ? null : Number(value);
   else if (key === "from") {

@@ -78,6 +78,19 @@ export const MOD_TARGETS = rules.MOD_TARGET_IDS.map(value =>
 export const BENEFITS_MAX = 6;          // SAVE_BYTES is 8000 and a seal snapshot is ~400
 export const BENEFIT_ROUNDS = [1, 2, 3, 10, 100];
 
+// HOW BIG AN EFFECT MAY BE. This was ±30 — a guess at the largest bonus anybody would ever write,
+// made before anybody had written one, and wrong (Juan, 2026-11-28): a Verum that lifts maximum HP
+// or a DM handing out a hundred points of something has every right to say so, and the sheet would
+// refuse it with no explanation at all.
+//
+// So the only limit left is the one the DATABASE actually has: `character_effects.amount` is a
+// SMALLINT, which stops at 32767. That is not a rule about play, it is the width of the column, and
+// a number past it would be a 500 from Postgres rather than a sentence from the app. Everything
+// that asks for an amount — the sheet's own dialog, the builder's block, the DM's board — reads
+// this one number, the first two over `/api/mod-targets`, so there is nowhere left for a second
+// opinion about it to live.
+export const MOD_AMOUNT_MAX = 32767;
+
 export const BENEFIT_KINDS = [
   { id: "modifier", name: "a bonus to something", ongoing: true },
   { id: "advantage", name: "advantage on something", ongoing: true },
@@ -141,7 +154,8 @@ export function cleanBenefit(b) {
   if (!TARGETS.has(target)) return null;
   const from = rules.DERIVE_FROM.some(d => d.id === b.from) ? String(b.from) : "";
   const amount = Math.trunc(Number(b.amount) || 0);
-  if (!from && (amount === 0 || amount < -30 || amount > 30)) return null;
+  // Zero is still not a benefit, and the column's own width is still the column's own width.
+  if (!from && (amount === 0 || Math.abs(amount) > MOD_AMOUNT_MAX)) return null;
   const times = from ? (Number(b.times) || 1) : 0;
   return { kind: "modifier", target, amount: from ? 0 : amount,
            ...(from ? { from, times } : {}), rounds, note };

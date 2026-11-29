@@ -7,8 +7,8 @@
 import * as rules from "./rules.js";
 import * as store from "./store.js";
 import { state, derived, mutate } from "./store.js";
-import { renderAll, targetLabel, MOD_TARGETS, ACCENTS, PORTRAITS, portraitUrl, fullArtUrl,
-  portraitOf, ACTION_COST, toggleHtml, TAB_ORDER } from "./view.js";
+import { renderAll, targetLabel, MOD_TARGETS, MOD_AMOUNT_MAX, ACCENTS, PORTRAITS, portraitUrl,
+  fullArtUrl, portraitOf, ACTION_COST, toggleHtml, TAB_ORDER } from "./view.js";
 import * as compendium from "./compendium.js";
 import * as ephemer from "./ephemer.js";
 import * as vault from "./vault.js";
@@ -2542,8 +2542,8 @@ function modifierDialog() {
           ${rules.DERIVE_FROM.map(d => `<option value="${d.id}">my ${esc(d.name)}</option>`).join("")}
         </select></label>
       <div class="fx2">
-        <input class="txt" id="mfA" type="number" value="1" min="-30" max="30" required
-          aria-label="How much">
+        <input class="txt" id="mfA" type="number" value="1" required
+          min="${-MOD_AMOUNT_MAX}" max="${MOD_AMOUNT_MAX}" aria-label="How much">
         <select class="txt" id="mfX" hidden aria-label="How many times">${rules.DERIVE_TIMES.map(t =>
           `<option value="${t.value}" ${t.value === 1 ? "selected" : ""}>${
             esc(t.name ? `${t.name} it` : "just it")}</option>`).join("")}</select>

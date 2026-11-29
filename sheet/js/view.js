@@ -21,8 +21,8 @@ export { PORTRAITS, portraitUrl, fullArtUrl, portraitOf, artUrl } from "./plates
 // The effect-target menu lives in `targets.js` for the same reason: the server serves it to the
 // Arcanum builder, whose plain <script> files cannot import a module, and the server cannot import
 // this one. Re-exported because the sheet has always asked view.js for them.
-import { targetLabel, MOD_TARGETS } from "./targets.js";
-export { targetLabel, MOD_TARGETS };
+import { targetLabel, MOD_TARGETS, MOD_AMOUNT_MAX } from "./targets.js";
+export { targetLabel, MOD_TARGETS, MOD_AMOUNT_MAX };
 
 // Eight accents, every one of them already a token in the app's palette, so a character can look
 // like themselves without any of them looking out of place beside the rest of Ephemer.

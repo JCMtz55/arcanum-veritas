@@ -47,7 +47,8 @@ section("table", {
 // durations a benefit may have. All of it is defined in sheet/js/rules.js and sheet/js/targets.js,
 // which this page cannot import — it is plain scripts — so it is asked for ONCE, the first time a
 // row is opened, and the list the board hands out is the list the sheet can read back.
-const VOCAB = { ready: false, loading: null, conditions: [], dice: [], targets: [], rounds: [] };
+const VOCAB = { ready: false, loading: null, conditions: [], dice: [], targets: [], rounds: [],
+                amountMax: 32767 };
 function ensureVocab() {
   if (VOCAB.ready || VOCAB.loading) return VOCAB.loading;
   VOCAB.loading = api("GET", "api/mod-targets").then(d => {
@@ -55,6 +56,7 @@ function ensureVocab() {
     VOCAB.dice = d.inspirationDice || ["d4", "d6", "d8", "d10", "d12", "d20"];
     VOCAB.targets = d.targets || [];
     VOCAB.rounds = d.rounds || [1, 2, 3, 10, 100];
+    VOCAB.amountMax = Number(d.amountMax) || VOCAB.amountMax;
     VOCAB.ready = true;
     if (UI.sec === "table") drawParty(); else drawBody();
   }).catch(() => { VOCAB.loading = null; });
@@ -475,7 +477,7 @@ function panelEffects(c) {
         aria-label="Name of the effect to grant ${escQ(c.name)}">
       <select class="search" id="ptyFxTarget${c.id}" aria-label="What it changes">${opts}</select>
       <span class="pair"><span class="lbl">By</span><div class="step">
-        <input class="stepv" type="number" min="-30" max="30" value="1" id="ptyFxAmt${c.id}" aria-label="By how much"></div></span>
+        <input class="stepv" type="number" min="${-VOCAB.amountMax}" max="${VOCAB.amountMax}" value="1" id="ptyFxAmt${c.id}" aria-label="By how much"></div></span>
       <select class="search" id="ptyFxRounds${c.id}" aria-label="For how long">${rounds}</select>
       <button class="mini go" onclick="partyEffectGrant(${c.id})">Grant</button>
     </div>
