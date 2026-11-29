@@ -34,6 +34,10 @@ const state = {
   // is where the characters are. The target ids come from the engine over `/api/mod-targets`, never
   // from a list typed out again here.
   benefits:    [],
+  // Whether the player has taken that block over. Until they do, the rows are derived from the
+  // Ring's own table and the Core verum, and re-derived whenever the numbers behind them move —
+  // see syncAutoBenefits in composer.js. One touch and the seal is theirs.
+  benefitsManual: false,
   benefitMenu: null,       // the served menu, fetched once the block is first opened
 };
 
