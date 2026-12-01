@@ -75,6 +75,7 @@ function renderPlayer() {
           grimmAssumed(u) ? " · matched by name" : ""}</span>` : ""}
         ${chars.map(c => `<span class="t">${esc(c.name)} · Lv ${c.level}</span>`).join("")}
         ${u.hasPassword ? "" : `<span class="t hot">no password yet — can't sign in</span>`}
+        ${u.lock?.locked ? `<span class="t hot">locked out — too many wrong passwords</span>` : ""}
       </div></div></div>`;
 
   if (!dm) {
@@ -118,8 +119,23 @@ function renderNewPlayer() {
 }
 
 // ── Account ────────────────────────────────────────────────
+// Eight wrong passwords inside fifteen minutes and the login stops answering that name from that
+// address. The count lives in the server's memory, so what the page shows is what this process has
+// seen since it started — a restart is itself an unlock, and the button is for when restarting the
+// server five minutes before a session is not the answer.
+function lockLine(lock) {
+  if (lock.locked)
+    return `locked out after ${lock.attempts} wrong passwords${lock.retryAt
+      ? ` — clears itself at ${new Date(lock.retryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+      : ""}`;
+  if (lock.attempts)
+    return `${lock.attempts} of ${lock.max} wrong passwords — not locked out`;
+  return "no failed sign-ins — nothing to clear";
+}
+
 function tabAccount(u) {
   const dm = u.role === "dm";
+  const lock = u.lock || { attempts: 0, max: 8, locked: false, retryAt: null };
   return `<div class="cdx-sec"><h2>Account</h2>
       <div class="adm-line">
         <input class="search" id="admName" value="${escQ(u.displayName)}" maxlength="60" aria-label="Name shown in the builder">
@@ -128,6 +144,10 @@ function tabAccount(u) {
       <div class="adm-line">
         <input class="search" id="admPass" type="text" autocomplete="off" placeholder="New password — at least 8 characters" aria-label="New password">
         <button class="mini" onclick="adminSetPassword(${u.id})">Set password</button>
+      </div>
+      <div class="adm-line">
+        <button class="mini ${lock.locked ? "on" : ""}" onclick="adminUnlock(${u.id})">Unlock sign-in</button>
+        <span class="t ${lock.locked ? "hot" : ""}">${lockLine(lock)}</span>
       </div>
       ${dm ? "" : `<div class="adm-line"><button class="mini adm-del" onclick="adminDelete(${u.id})">Delete this player</button></div>`}
     </div>
@@ -531,6 +551,19 @@ function adminSetPassword(id) {
   const el = document.getElementById("admPass");
   api("PATCH", `api/admin/users/${id}`, { password: el.value })
     .then(() => { el.value = ""; toast("Password set"); return reload(); }).catch(err => toast(err.message));
+}
+// Clears the wrong-password count on every address that has tried this name, so they can try
+// again now. The password is untouched — a player who has forgotten it needs Set password instead.
+function adminUnlock(id) {
+  const u = userById(id);
+  api("POST", `api/admin/users/${id}/unlock`)
+    .then(res => {
+      toast(res.cleared
+        ? `${u?.displayName || "They"} can try signing in again`
+        : "Nothing was locked — they can already sign in");
+      return reload();
+    })
+    .catch(err => toast(err.message));
 }
 function adminDelete(id) {
   const u = userById(id);

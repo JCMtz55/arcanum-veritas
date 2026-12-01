@@ -35,7 +35,14 @@ const MODES = {
       slotLevel: Math.min(9, Math.max(1, d.slotLevel | 0)), core: d.core, coreVerum: d.coreVerum || null,
       compType: d.compType, compSub: d.compSub, complements: d.complements || [],
       shape: d.shape || "sphere", manner: d.manner || "standard", phase: d.phase || 0, sealName: name,
-      benefits: Array.isArray(d.benefits) ? d.benefits : [],
+      // The `auto` flag comes OFF on the way in. A loaded seal is a seal as it was written down,
+      // not one still being kept in step with a card, and a row still wearing "from the card"
+      // would be claiming a thing that is no longer true.
+      benefits: (Array.isArray(d.benefits) ? d.benefits : []).map(({ auto, ...b }) => b),
+      // A save that already carries benefits is somebody's written seal, and it is restored exactly
+      // as written. A save from before the block existed carries none, so it is filled in from the
+      // card like any other seal — which is the only way an old save ever grows a cast button.
+      benefitsManual: Array.isArray(d.benefits) && d.benefits.length > 0,
     }),
   },
   ign: {

@@ -251,6 +251,12 @@ i.dom-cosmical{color:var(--d-cosmical)}
    that rearranges the row it is sitting in should not be sitting in that row. */
 .ben-r .ben-k{flex:0 1 260px;min-width:0;font-weight:600}
 .ben-once{font-family:var(--sans);font-size:10.5px;color:var(--mute);font-style:italic}
+/* A row the composer wrote off the card, rather than one the player typed. Quiet: it is not a
+   warning, it is a note saying where the number came from and that it is still tracking. */
+.ben.auto{border-style:dashed}
+.ben-auto{flex:none;font-family:var(--sans);font-size:9.5px;letter-spacing:.04em;
+  text-transform:uppercase;color:var(--mute);border:1px solid var(--line);
+  border-radius:999px;padding:2px 8px;cursor:help}
 .ben-n{margin-top:6px;width:100%}
 .empty{padding:34px 20px;text-align:center;color:var(--mute);font-style:italic;font-size:14px}
 
@@ -392,7 +398,12 @@ i.dom-cosmical{color:var(--d-cosmical)}
   font-size:12.5px;font-weight:600;color:var(--bone);
   border:1px solid var(--brass);background:rgba(176,136,66,.16)}
 .c-castb:hover{border-color:#d2a558;background:rgba(176,136,66,.28)}
+/* Supportive, but nothing written under "What it grants" yet. The control stays on the card and
+   goes quiet rather than disappearing: a missing button says nothing, a dimmed one says why. */
+.c-castb.off{cursor:default;color:var(--mute);border-color:var(--line);background:transparent}
+.c-castb.off:hover{border-color:var(--line);background:transparent}
 .c-casth{font-family:var(--sans);font-size:11px;color:var(--mute)}
+.c-casth b{color:var(--bone2);font-weight:600}
 .raw{white-space:pre-wrap;font-family:var(--sans);font-size:12px;line-height:1.6;color:var(--bone2);padding:16px}
 
 /* rules drawer */

@@ -770,7 +770,7 @@ test("a cast can only come from your own character, and only reach a player's", 
   // Nor does a forged amount.
   assert.equal((await api("tester", "POST", "/api/effects",
     { fromCharacterId: mine.id, label: "X", targets: [theirs.id],
-      benefits: [{ target: "ac", amount: 500 }] })).status, 400);
+      benefits: [{ target: "ac", amount: 40000 }] })).status, 400);   // past MOD_AMOUNT_MAX (32767)
 });
 
 test("either end can drop a granted effect, and nobody else can", async () => {
@@ -1188,6 +1188,69 @@ test("exhaustion is the account's own, and a stranger has none", async () => {
   if (mine.character && theirs.character) assert.notEqual(mine.character.id, theirs.character.id);
   const tesserId = mine.character.id;
   assert.ok(!theirs.characters.some(c => c.id === tesserId));
+});
+
+// ── The board's change stamp ────────────────────────────────────────────
+// The initiative board reads a PC's hit points, AC, conditions, Wounds and slots live from their
+// sheet, and it finds out that one of them moved by asking this: nine counters, a few dozen bytes,
+// about once a second. The whole party is fetched only when the answer changes.
+//
+// Which makes this stamp the thing the board's liveness now rests on. If it ever stops moving when
+// a sheet moves, the board silently stops updating — the exact failure it exists to end — so every
+// writer that the board draws from is pinned here.
+test("the board's change stamp moves when a sheet does, and holds still when nothing has", async () => {
+  // Whichever of this account's characters is to hand — by here the suite has made plenty, and the
+  // account's own ceiling of twenty-four is not what this test is about.
+  const mine = (await api("tester", "GET", "/api/characters")).characters;
+  const character = mine[0] || (await makeCharacter("tester", "Stamp Subject")).character;
+
+  const first = await api("dm", "GET", "/api/initiative/rev");
+  assert.equal(first.status, 200);
+  assert.equal(typeof first.rev, "string");
+
+  // Asked twice with nothing in between — the same answer, or the board would fetch the whole party
+  // every second for nothing, which is what this route exists to stop.
+  assert.equal((await api("dm", "GET", "/api/initiative/rev")).rev, first.rev);
+
+  // The DM marking a Wound through the board — the vitals route every number the board writes goes
+  // through. (A Wound rather than hit points because a sheet nobody has filled in has a maximum of
+  // one, and what is being tested is the stamp, not the ceiling.)
+  const hit = await api("dm", "PUT", `/api/characters/${character.id}/vitals`, { vitals: { wounds: 2 } });
+  assert.equal(hit.status, 200);
+  const afterHp = (await api("dm", "GET", "/api/initiative/rev")).rev;
+  assert.notEqual(afterHp, first.rev);
+
+  // The player saving their own sheet.
+  const now = await api("tester", "GET", `/api/characters/${character.id}`);
+  const saved = await api("tester", "PUT", `/api/characters/${character.id}`,
+    { version: now.character.version, sheet: { ...now.character.sheet, tempHp: 7 } });
+  assert.equal(saved.status, 200);
+  const afterSave = (await api("dm", "GET", "/api/initiative/rev")).rev;
+  assert.notEqual(afterSave, afterHp);
+
+  // A Grimm Slot spent on either of the player's own screens — the board only ever reads those.
+  await api("tester", "PUT", "/api/grimms/live/white-rabbit", { ...FULL, used: 2 });
+  const afterGrimm = (await api("dm", "GET", "/api/initiative/rev")).rev;
+  assert.notEqual(afterGrimm, afterSave);
+
+  // The fight itself, so the room's screen follows the board on the same stamp.
+  await api("dm", "PUT", "/api/initiative", { state: { round: 2, inCombat: true, combatants: [] } });
+  assert.notEqual((await api("dm", "GET", "/api/initiative/rev")).rev, afterGrimm);
+
+  // The whole board carries the same stamp, taken before it was read: a page must never be left
+  // holding a stamp NEWER than the data it drew, or the change would never be asked for again.
+  const board = await api("dm", "GET", "/api/initiative");
+  assert.equal(typeof board.rev, "string");
+
+  // A player may ask. The room's screen is a player page, and it is the one that most needs this.
+  const asPlayer = await api("tester", "GET", "/api/initiative/rev");
+  assert.equal(asPlayer.status, 200);
+  assert.equal(typeof asPlayer.rev, "string");
+  // And the player's own view of the fight carries one too.
+  assert.equal(typeof (await api("tester", "GET", "/api/initiative")).rev, "string");
+
+  // Nobody at all is still nobody.
+  assert.equal((await api(null, "GET", "/api/initiative/rev")).status, 401);
 });
 
 // The fight, as every tool now reads it. The board writes the round onto every sheet at the table

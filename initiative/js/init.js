@@ -28,11 +28,14 @@
 // ═══════════════════════════════════════════════════════════
 const API_BASE = "../";
 
-async function api(method, url, body) {
+// `signal` is for the two requests the page makes on a timer: a fetch that never comes back must
+// not be allowed to hold the next one up for the rest of the night (see the poll).
+async function api(method, url, body, opts = {}) {
   const r = await fetch(API_BASE + url, {
     method,
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
+    signal: opts.signal,
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
@@ -108,15 +111,29 @@ let ASROOM = false;      // #player — the DM looking at what the room sees
 
 // One writer, so there is nothing to race: the board is pushed whole, on a short debounce, and the
 // poll below refuses to overwrite it while anything is in flight.
-let DIRTY = false, PUSHING = false, PUSH_T = null, REDRAW = false;
+let DIRTY = false, PUSHING = false, PUSH_T = null, REDRAW = false, PUSH_FAILS = 0;
 
 function push() {
   DIRTY = true;
   clearTimeout(PUSH_T);
   PUSH_T = setTimeout(async () => {
     PUSHING = true; DIRTY = false;
-    try { S = (await api("PUT", "api/initiative", { state: S })).state; }
-    catch (err) { DIRTY = true; toast(err.message); }
+    try { S = (await api("PUT", "api/initiative", { state: S })).state; PUSH_FAILS = 0; }
+    catch (err) {
+      // A write that failed leaves the board DIRTY, and a dirty board refuses everything the poll
+      // brings back — which is correct while there is something to send, and a board that has
+      // quietly stopped updating if nothing ever sends it. So it is sent again, four times, backing
+      // off; after that the DM is told rather than left looking at a frozen screen.
+      DIRTY = true;
+      if (++PUSH_FAILS <= 4) {
+        toast(err.message);
+        PUSHING = false;
+        setTimeout(push, 600 * PUSH_FAILS);
+        return;
+      }
+      DIRTY = false;           // stop refusing the server: what is on the screen is now the loser
+      toast(`${err.message} — the board could not be saved, so this screen is being re-read from the server.`);
+    }
     finally { PUSHING = false; }
   }, 280);
 }
@@ -227,45 +244,131 @@ const newId = () => Math.random().toString(36).slice(2, 10);
 // ═══════════════════════════════════════════════════════════
 //  DRAWING — the DM's board
 // ═══════════════════════════════════════════════════════════
-// A redraw while somebody is typing would take the caret with it, and this page is typed into
-// constantly — initiative numbers, damage, a monster's hit points. So a draw that lands on a
-// focused field is deferred to the blur instead.
-// Only a FIELD defers a draw, and only a draw the poll asked for. A button is not a field: a click
-// on Add that had to wait for the cursor to leave the form would look like a board that ignores you.
-const typing = () => {
-  const a = document.activeElement;
-  // The whole drawer, not just the add form: the library's search box and a lineup's name are
-  // typed into too, and a poll that repainted either under the cursor would eat what was typed.
-  return !!a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && !!a.closest?.(".ini-order, .ini-side");
-};
-document.addEventListener("focusout", () => setTimeout(() => {
-  if (REDRAW && !typing()) { REDRAW = false; draw(); }
-}, 0));
+// A repaint KEEPS what is in the boxes now, along with the caret and the focus (see `paint`), so a
+// poll landing mid-sentence is no longer a poll that eats the sentence — and a focused field is no
+// longer a reason to stop drawing the board. It used to be the whole reason: `typing()` returned
+// true for any box on the page, a draw the poll asked for was put off until the cursor left, and a
+// DM who clicked into a damage box and left it there watched a board that had quietly stopped
+// moving. That is the bug this is the other half of.
+//
+// Two things still cannot survive having their node replaced underneath them, and they are all that
+// is deferred now:
+//
+//   · A CLICK HALFWAY THROUGH — a repaint between the press and the release leaves the release with
+//     no button under it, and the click never happens. The pointer can be anywhere, so this one
+//     holds the whole draw; it is over in the time it takes to let go of a mouse button.
+//   · AN OPEN <select> — a grade, a Renown, a Grimm stage. The browser shuts it the moment its node
+//     is replaced. That is held in `paint`, by the ONE panel the open menu is in, because a board
+//     that stopped drawing the order because a dropdown in the drawer had the focus would be the
+//     bug this is here to fix, wearing a smaller hat.
+let POINTER = false, REDRAW_AT = 0, SOFT = false;
 
-// `soft` is a draw nobody asked for — the four-second poll. Those wait for the cursor; everything
-// the DM does draws at once.
+// The flush is a tick late on purpose, both times: the click lands in the task after `pointerup`,
+// and repainting out from under it is the very thing being avoided here.
+const flush = () => setTimeout(() => {
+  if (REDRAW && !POINTER) draw();
+}, 0);
+document.addEventListener("focusout", flush);
+document.addEventListener("pointerup", () => { POINTER = false; flush(); });
+document.addEventListener("pointercancel", () => { POINTER = false; flush(); });
+document.addEventListener("pointerdown", () => { POINTER = true; });
+
+// `soft` is a draw nobody asked for — the poll's. Everything the DM does draws at once, open menu
+// or not: a dropdown that has just been picked from is a dropdown that must show what was picked.
 function draw(soft) {
   if (ASROOM) return;
-  if (soft && typing()) { REDRAW = true; return; }
-  drawClock(); drawOrder(); drawSide();
+  if (soft && POINTER) { REDRAW = true; REDRAW_AT = REDRAW_AT || Date.now(); return; }
+  REDRAW = false; REDRAW_AT = 0;
+  SOFT = !!soft;
+  try { drawClock(); drawOrder(); drawSide(); } finally { SOFT = false; FORCE = false; }
 }
 
 // Painting a panel only when its markup actually changed. The poll redraws every four seconds, and
 // an innerHTML that writes the same string back still empties every field under it: a monster typed
 // in but not yet added, a damage roll waiting on the Enter key. Nothing on this page is allowed to
 // disappear because four seconds went by.
-const PAINTED = {};
+// Every twenty seconds, with the board that is fetched regardless: paint everything whether or not
+// it looks unchanged. The cache below is the only thing standing between a change and the screen,
+// and a board that has quietly stopped repainting is the complaint this whole file is answering —
+// so there is a floor under it, and the floor is cheap.
+let FORCE = false;
+
+// ── What a repaint must not take with it ───────────────────
+// A field's name ACROSS a repaint. The markup is rebuilt from scratch every time, so the node is
+// never the same object twice — what has to survive is "the damage box on Milo's row", not a
+// reference to it. The row's `data-id` names the row, the id or class and the aria-label name the
+// box inside it, and an index settles anything still tied.
+function fieldsIn(node) {
+  const keys = new Map();
+  const seen = {};
+  for (const n of node.querySelectorAll("input, textarea, select")) {
+    if (n.type === "file") continue;             // nothing in one survives being read, let alone set
+    const scope = n.closest("[data-id]")?.dataset.id || "";
+    const base = `${scope}|${n.id || ""}|${n.className || ""}|${n.getAttribute("aria-label") || ""}`;
+    const i = seen[base] = (seen[base] ?? -1) + 1;
+    keys.set(`${base}|${i}`, n);
+  }
+  return keys;
+}
+
+// What the MARKUP says a box holds, as against what somebody has typed into it. A box the markup
+// gives no value at all — the damage box — is the DM's the moment there is anything in it.
+const asWritten = n => n.tagName === "SELECT"
+  ? (n.querySelector("option[selected]")?.value ?? n.querySelector("option")?.value ?? "")
+  : (n.getAttribute("value") ?? "");
+
 function paint(id, html) {
   const node = el(id);
   if (!node) return;
-  // The cache is keyed on the ID, but the NODE can be replaced under it: the dialog rebuilds its
-  // whole body every time it opens, and a panel inside it would then be skipped as "unchanged" and
-  // left empty — which is what happened to the strip of conditions already on a creature. The flag
-  // is on the node, so a node that has just been built is always painted.
-  if (PAINTED[id] === html && node.dataset.pnt) return;
-  PAINTED[id] = html;
+  // What was last painted is remembered ON THE NODE rather than in a table beside it. The node can
+  // be replaced underneath an id — the dialog rebuilds its whole body every time it opens — and a
+  // table keyed on the id would then call a brand-new, empty panel "unchanged" and leave it empty,
+  // which is what once happened to the strip of conditions already on a creature. A mark on the
+  // node cannot outlive the node, so the two can never disagree about what is on the screen.
+  if (!FORCE && node.__paint === html) return;
+
+  // An OPEN dropdown, on a draw nobody asked for. Replacing its node shuts it, and nothing can put
+  // it back open — so this one panel waits for the menu to be done with. Only on a soft draw: a
+  // dropdown that has just been picked from is one that must show what was picked.
+  if (SOFT && document.activeElement?.tagName === "SELECT" && node.contains(document.activeElement)) {
+    REDRAW = true; REDRAW_AT = REDRAW_AT || Date.now();
+    return;
+  }
+
+  // Everything about this panel that is the DM'S and not the server's: a damage roll waiting on the
+  // Enter key, half an initiative number, the caret three characters into it, how far down the
+  // library has been scrolled. None of it is in the markup and all of it is destroyed by
+  // `innerHTML` — so it is lifted out here and put back below.
+  //
+  // THIS IS WHY THE BOARD NO LONGER STOPS UPDATING WHILE SOMEBODY TYPES. A poll used to defer its
+  // whole draw until the cursor left the page, because a repaint ate what was in the boxes; a DM
+  // who left the cursor in a damage box was looking at a board frozen at the moment they clicked
+  // into it. A repaint that keeps the boxes needs no such deferral.
+  const held = new Map();
+  for (const [key, n] of fieldsIn(node)) {
+    const live = n === document.activeElement;
+    if (!live && n.value === asWritten(n)) continue;
+    held.set(key, { value: n.value, start: n.selectionStart, end: n.selectionEnd, live });
+  }
+  const scrolled = node.scrollTop;
+
   node.innerHTML = html;
-  node.dataset.pnt = "1";
+  node.__paint = html;
+
+  if (held.size) {
+    const now = fieldsIn(node);
+    for (const [key, s] of held) {
+      const n = now.get(key);
+      if (!n) continue;                          // that row is gone — so is what was typed into it
+      if (n.value !== s.value) n.value = s.value;
+      if (!s.live) continue;
+      n.focus({ preventScroll: true });
+      // A caret is a thing only some boxes have: a checkbox or a number input throws when one is
+      // set on it, and a board must not stop drawing over a caret.
+      try { if (s.start != null) n.setSelectionRange(s.start, s.end); } catch (e) {}
+    }
+  }
+  if (scrolled) node.scrollTop = scrolled;
 }
 
 function drawClock() {
@@ -2851,19 +2954,65 @@ function splashStats(turn) {
 // ═══════════════════════════════════════════════════════════
 //  POLL AND BOOT
 // ═══════════════════════════════════════════════════════════
-// Four seconds while a fight is running, twelve while it is not — the same reasoning as the party
-// board's own timer, and nothing polls at all in a background tab.
-const TICK = 4000;
-let ticks = 0;
+// A PC's hit points, AC, conditions, Wounds, slots and both Exhaustions are read LIVE from their
+// sheet — that is the whole point of this board — so how fast they arrive is how true the board is.
+// It used to be a whole board fetched every four seconds in a fight and every twelve out of one,
+// which meant a player could change something, watch their own screen move, and watch the DM's
+// not — for ten seconds, which at a table is long enough to roll on the old number.
+//
+// So the question asked on the timer is no longer "give me the board". It is "has anything
+// changed?" — nine counters, a few dozen bytes, about once a second (`/api/initiative/rev`,
+// boardRev in server/server.js). A whole board is fetched only when one of them has moved, which in
+// practice is the moment somebody writes something and almost never otherwise. The board is a
+// second behind instead of ten, and the wire carries less than it did before.
+//
+// Three safety nets, because a tool that silently stops updating is the thing being fixed and not
+// something to swap for a cleverer version of:
+//
+//   · A WHOLE BOARD every twenty seconds regardless, so a change no counter happens to notice is
+//     caught anyway rather than never.
+//   · THE OLD BEHAVIOUR if the cheap question is not answered at all — an older server, a proxy
+//     eating the route — rather than a page that quietly stops asking.
+//   · A PULL THE MOMENT THE PAGE COMES BACK, which is the staleness nobody had covered: nothing
+//     polls in a hidden tab, so a DM who looked at a sheet in another window and came back was
+//     reading numbers from before they left until the next tick came round.
+const REV_TICK = 1100;         // in a fight: how often the cheap question is asked
+const REV_IDLE = 3300;         // out of one
+const FULL_EVERY = 20000;      // a whole board regardless of the counters
+let LAST_REV = "";             // the stamp the board on the screen was drawn from
+let REV_OK = true, REV_FAILS = 0;
+let lastFull = 0, lastAsk = 0;
 
-async function pull() {
-  const d = await api("GET", "api/initiative" + (ASROOM ? "?view=1" : ""));
+// Every fetch of the board goes through ONE chain, so two can never be in the air at once and an
+// older answer can never land on top of a newer one. With a bare timer and a request that took
+// longer than the gap, that was not theoretical: several would be in flight and the party was drawn
+// from whichever happened to arrive last. It also means a pull asked for straight after a write —
+// `hit`, `bumpWound` — begins after that write's own pull has finished, so it sees the write.
+let CHAIN = Promise.resolve();
+function pull() {
+  CHAIN = CHAIN.then(pullNow, pullNow);
+  return CHAIN;
+}
+
+// Never throws: the callers are a timer and a handful of handlers after a write, and a dropped poll
+// is the next poll's problem. Returns whether the board on the screen is now the server's.
+async function pullNow() {
+  const ctl = new AbortController();
+  const bail = setTimeout(() => ctl.abort(), 8000);
+  let d;
+  try { d = await api("GET", "api/initiative" + (ASROOM ? "?view=1" : ""), null, { signal: ctl.signal }); }
+  catch { return false; }
+  finally { clearTimeout(bail); }
+
+  lastFull = Date.now();
+  // The stamp this board was drawn from, taken from the same read that drew it. See boardRev.
+  if (typeof d.rev === "string") LAST_REV = d.rev;
   if (d.role !== "dm" || ASROOM) {
     // The DM previewing the room is served the player's own resolved view (`?view=1`), so the
     // preview is the television rather than a drawing of it.
     ROOM = d.view || ROOM;
     drawRoom();
-    return;
+    return true;
   }
   PARTY = d.party || [];
   if (d.emotions?.length) EMOTIONS = d.emotions;
@@ -2874,14 +3023,60 @@ async function pull() {
   SAVED = d.encounters || [];
   if (!DIRTY && !PUSHING) S = { ...S, ...d.state };
   draw(true);
+  return true;
+}
+
+// The cheap question. A route that is not there — or two failures of any kind — and the page goes
+// back to fetching the whole board on a timer, which is slower but is never silent.
+async function askRev() {
+  const ctl = new AbortController();
+  const bail = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const d = await api("GET", "api/initiative/rev", null, { signal: ctl.signal });
+    REV_FAILS = 0;
+    if (typeof d.rev !== "string") { REV_OK = false; return true; }
+    return d.rev !== LAST_REV;
+  } catch {
+    if (++REV_FAILS >= 2) REV_OK = false;
+    return false;
+  } finally { clearTimeout(bail); }
 }
 
 setInterval(async () => {
   if (document.hidden) return;
-  ticks++;
-  if (!ASROOM && S && !S.inCombat && ticks % 3) return;      // out of combat, every third tick
-  try { await pull(); } catch { /* a dropped poll is the next poll's problem */ }
-}, TICK);
+  // A press whose release never arrived — the pointer left the window, the button came up over a
+  // dialog — would leave the board held shut for good. After a second and a half it is not a click
+  // any more. The draw is still a soft one, so an open dropdown keeps its own panel.
+  if (REDRAW && POINTER && Date.now() - REDRAW_AT > 1500) { POINTER = false; draw(true); }
+
+  const fighting = ASROOM ? !!ROOM?.inCombat : !!S?.inCombat;
+  const now = Date.now();
+  // Without the cheap question there is nothing to ask but for the board itself — the old two
+  // rates, four seconds and twelve.
+  const gap = REV_OK ? (fighting ? REV_TICK : REV_IDLE) : (fighting ? 4000 : 12000);
+  if (now - lastAsk < gap - 60) return;
+  lastAsk = now;
+
+  // The board fetched regardless of the counters, and painted regardless of what is cached.
+  if (!REV_OK || now - lastFull > FULL_EVERY) { FORCE = true; await pull(); return; }
+  if (await askRev()) await pull();
+}, 400);
+
+// Coming back to the page. ⚠️ Two events, for the reason the character sheet gives in app.js:
+// `visibilitychange` catches a tab switched away from and back, and `focus` catches the board and a
+// sheet open SIDE BY SIDE in two windows, where neither page is ever hidden and visibilitychange
+// never fires. Both fire on a tab switch, hence the guard.
+let lastWake = 0;
+function wake() {
+  if (document.hidden) return;
+  const now = Date.now();
+  if (now - lastWake < 700) return;
+  lastWake = now;
+  lastAsk = now;              // the tick needs no second look right behind this one
+  pull();
+}
+document.addEventListener("visibilitychange", wake);
+window.addEventListener("focus", wake);
 
 // Space, N and → are the next turn; B and ← go back; R rolls the monsters; A opens the drawer. Not
 // while something is being typed into, and not while a dialog is open.
@@ -2918,6 +3113,11 @@ async function boot() {
   let d;
   try { d = await api("GET", "api/initiative" + (ASROOM ? "?view=1" : "")); }
   catch (err) { return showLocked(err.message); }
+
+  // The stamp this first board was drawn from, so the cheap question has something to compare
+  // against from the first tick rather than fetching a whole board to find out it has nothing.
+  if (typeof d.rev === "string") LAST_REV = d.rev;
+  lastFull = Date.now();
 
   if (d.role === "dm" && !ASROOM) {
     S = d.state; PARTY = d.party || []; SAVED = d.encounters || [];

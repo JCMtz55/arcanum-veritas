@@ -23,7 +23,8 @@ test("the menu is the engine's list, in the engine's order", () => {
 test("a benefit the sheet could not apply is not a benefit", () => {
   assert.equal(T.cleanBenefit({ target: "morale", amount: 2 }), null);
   assert.equal(T.cleanBenefit({ target: "ac", amount: 0 }), null);     // a +0 is not an effect
-  assert.equal(T.cleanBenefit({ target: "ac", amount: 99 }), null);    // nor is a forged one
+  assert.equal(T.cleanBenefit({ target: "ac", amount: 99 }).amount, 99);  // no ±30 cap any more
+  assert.equal(T.cleanBenefit({ target: "ac", amount: T.MOD_AMOUNT_MAX + 1 }), null);  // but a forged one
   assert.equal(T.cleanBenefit(null), null);
   assert.equal(T.cleanBenefit("ac"), null);
 });
