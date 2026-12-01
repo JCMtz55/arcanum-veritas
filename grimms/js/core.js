@@ -412,6 +412,16 @@ async function pushExh() {
 // and everything below no-ops, exactly as the chains and toggles do.
 let SOULS_SYNCED = false;
 
+// A soul's own character sheet, when it has one (CS-115): `SOUL_SHEETS[gid][soulKey]` holds that
+// sheet's permanent numbers — AC, maximum HP, speed, the six scores, level — read from the server
+// with the roster. `sbAll` lays them over the scraped statblock in place of the player's edits.
+//
+// ⚠️ DELIBERATELY NOT IN `S`. It is never saved to localStorage and never sent back up: the SHEET owns
+// those numbers, and a copy stored here would be a second answer that goes stale the first time the
+// sheet changes. Offline — a static host, no server — this stays empty and `sbAll` falls back to the
+// edits exactly as it always has, which is the whole of the offline story.
+const SOUL_SHEETS = {};
+
 // The three bags the sheet keeps → one record per soul, which is what the server stores.
 function soulsPayload(gid) {
   const x = sheet(gid).x || {}, own = {}, out = {};
@@ -426,7 +436,11 @@ function soulsPayload(gid) {
 function applySouls(gid, bag) {
   const x = sheet(gid).x;
   x.souls = {}; x.edits = {}; x.statblocks = [];
+  SOUL_SHEETS[gid] = {};
   for (const [k, v] of Object.entries(bag || {})) {
+    // The sheet's numbers go to their own map and nowhere near `x`, so `soulsPayload` can never send
+    // them back up as if they were the player's edits.
+    if (v.sheet) SOUL_SHEETS[gid][k] = v.sheet;
     x.souls[k] = v.state || {};
     if (v.edits && v.edits.name) x.statblocks.push({ ...v.edits, id: k });
     else if (v.edits && Object.keys(v.edits).length) x.edits[k] = v.edits;

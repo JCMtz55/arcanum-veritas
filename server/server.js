@@ -20,6 +20,10 @@ import * as plates from "../sheet/js/plates.js";
 // asks for the list over the wire and the server is what answers.
 import * as targets from "../sheet/js/targets.js";
 import * as conditionBook from "../sheet/js/conditions.js";
+// Reading a Servant's statblock off its vault note, ported from the Grimm Companion so a Servant can
+// be given its own sheet (CS-115). The Companion is plain <script> files and cannot be imported —
+// the same reason `targets.js` exists — and the two copies of the reader must agree.
+import * as statblock from "../sheet/js/statblock.js";
 // Reading a Fight Club compendium XML. The same module sheet/tools/build-srd.mjs uses offline, so a
 // class the DM imports tonight is shaped exactly like the SRD classes that shipped with the repo.
 import { convert as convertCompendium, KINDS as COMPENDIUM_KINDS } from "../sheet/js/fc5e.mjs";
@@ -727,12 +731,47 @@ const asJson = (v, fallback = {}) => { try { const o = JSON.parse(v); return o &
 
 app.get("/api/grimms/souls", requireUser, async (req, res) => {
   const { rows } = await db.query(
-    "SELECT grimm_id, soul_key, edits, state FROM grimm_souls WHERE user_id = $1", [req.user.id]);
+    "SELECT grimm_id, soul_key, edits, state, character_id, sheet_id FROM grimm_souls WHERE user_id = $1", [req.user.id]);
   const adopted = (await db.query(
     "SELECT grimm_id FROM grimm_souls_adopted WHERE user_id = $1", [req.user.id])).rows.map(r => r.grimm_id);
   const out = {};
+  // `characterId` is which character this soul answers to, or null for one recorded before there
+  // was anything to answer to (CS-113). The Companion ignores the field entirely — it has one
+  // roster per account and always did — and the character sheet's Minions tab is the only reader.
+  // A soul with its own sheet (CS-115) hands the Companion that sheet's NUMBERS, so the Companion can
+  // summon it at the maximum HP and AC its sheet holds rather than the ones scraped off its note. One
+  // query for all of them, never one per soul, and worked out by the same engine the sheet uses, so
+  // the Companion and the sheet cannot disagree about Catrin's armour class.
+  //
+  // Only the soul's PERMANENT numbers travel. Current HP, prepared, on the field, Elite and form stay
+  // the Companion's own (Juan, 2026-12-01: "follow the canon line").
+  const sheetIds = rows.map(r => r.sheet_id).filter(Boolean);
+  const sheets = {};
+  if (sheetIds.length) {
+    const { rows: cs } = await db.query(
+      `SELECT * FROM characters WHERE id = ANY($1::int[]) AND user_id = $2 AND archived = false`,
+      [sheetIds, req.user.id]);
+    for (const c of cs) {
+      const ch = forRules(c);
+      // CR the way the sheet's own Servant card reads it: from the level for an Adventurer Soul, and
+      // from the note for a soul with no class level (a Legendary Summon). The Companion uses a soul's
+      // CR for Arcane Repose and the over-the-cap flag, so it must be the sheet's answer, not a guess.
+      const sv = ch.servant || {};
+      const cr = sv.classLevel != null ? rules.adventurerCr(c.level)
+        : (Number(sv.cr) || rules.adventurerCr(c.level));
+      sheets[c.id] = {
+        name: c.name, level: c.level, cr: cr == null ? "" : String(cr),
+        ac: rules.armorClass(ch), hp: rules.maxHp(ch), speed: rules.speed(ch),
+        ...Object.fromEntries(["str", "dex", "con", "int", "wis", "cha"]
+          .map(a => [a, rules.abilityScore(ch, a)])),
+      };
+    }
+  }
+  // `sheetId` is the soul's OWN sheet, when it has been given one — a different relation from
+  // `characterId`, which is who it answers to. Never confuse the two; see db.js.
   for (const r of rows) (out[r.grimm_id] = out[r.grimm_id] || {})[r.soul_key] =
-    { edits: asJson(r.edits), state: asJson(r.state) };
+    { edits: asJson(r.edits), state: asJson(r.state), characterId: r.character_id ?? null,
+      sheetId: r.sheet_id ?? null, sheet: r.sheet_id ? (sheets[r.sheet_id] || null) : null };
   res.json({ grimms: out, adopted });
 });
 
@@ -778,6 +817,190 @@ app.put("/api/grimms/souls/:grimm", requireUser, async (req, res) => {
   else if (req.body.clear === true)
     await db.query("DELETE FROM grimm_souls WHERE user_id = $1 AND grimm_id = $2", [req.user.id, grimm]);
   res.json({ ok: true, saved: keys.length });
+});
+
+// Which character a soul answers to (CS-113). Its own route, and NOT part of the roster PUT above,
+// for a reason worth stating: that PUT is the Companion rewriting its whole roster from a browser
+// that has never heard of a character. If the link travelled with it, every sync would blank it.
+// So the Companion goes on owning `edits` and `state`, the sheet owns `character_id`, and the two
+// write different columns of the same row and can never undo each other.
+app.put("/api/grimms/souls/:grimm/link", requireUser, async (req, res) => {
+  const grimm = req.params.grimm;
+  if (!GRIMM_ID.test(grimm)) return res.status(400).json({ error: "Not a Grimm." });
+  const key = String(req.body?.soulKey || "");
+  if (!SOUL_KEY.test(key)) return res.status(400).json({ error: "Not a soul." });
+
+  const raw = req.body?.characterId;
+  const characterId = raw == null || raw === "" ? null : parseInt(raw, 10) || 0;
+  if (characterId != null) {
+    const { rows } = await db.query(
+      `SELECT owner_character_id FROM characters WHERE id = $1 AND user_id = $2 AND archived = false`,
+      [characterId, req.user.id]);
+    if (!rows.length) return res.status(400).json({ error: "That is not your character." });
+    // A Servant cannot answer to a minion — and once a soul has a sheet, that sheet becomes the new
+    // commander's minion, so this is the one-level rule from CS-113 arriving by a side door.
+    if (rows[0].owner_character_id != null)
+      return res.status(400).json({ error: "That character is a minion itself — minions do not command minions." });
+  }
+
+  // A soul with its own sheet (CS-115) carries that sheet WITH it. Its sheet is a minion of whoever
+  // the soul answers to, so the two must move together — otherwise the soul answers to one character
+  // while its own sheet answers to another, and the Minions tab and the roster disagree about whose
+  // it is. And it cannot be set free: a Servant's sheet with no commander is not a minion of anyone,
+  // which would put it on the party roster as an eighth player character.
+  const cur = (await db.query(
+    `SELECT sheet_id FROM grimm_souls WHERE user_id = $1 AND grimm_id = $2 AND soul_key = $3`,
+    [req.user.id, grimm, key])).rows[0];
+  if (!cur)
+    return res.status(404).json({ error: "That soul is not on your roster — record it in the Companion first." });
+  if (cur.sheet_id && characterId == null)
+    return res.status(400).json({ error: "It has its own sheet — give it a new commander instead of none." });
+
+  const { rows } = await db.query(
+    `UPDATE grimm_souls SET character_id = $1, updated_at = now()
+      WHERE user_id = $2 AND grimm_id = $3 AND soul_key = $4 RETURNING soul_key`,
+    [characterId, req.user.id, grimm, key]);
+  if (!rows.length)
+    return res.status(404).json({ error: "That soul is not on your roster — record it in the Companion first." });
+  if (cur.sheet_id)
+    await db.query(`UPDATE characters SET owner_character_id = $1, updated_at = now()
+                     WHERE id = $2 AND user_id = $3`, [characterId, cur.sheet_id, req.user.id]);
+  res.json({ ok: true, soulKey: key, characterId });
+});
+
+// Give a Servant its own sheet (CS-115). The soul stops being only a Companion statblock and gains a
+// real character sheet, seeded from its vault note — five of the six are ordinary 11th-level
+// characters "built by the book", which the sheet already models.
+//
+// THE SPLIT IS CANON, and this route is where it is drawn. Gate of Caelum: "Every Servant answers the
+// call at zero on anything that accumulates or counts down" — so the SHEET is the soul (class, level,
+// scores, gear, max HP, AC) and the Companion keeps the summoning (prepared, on the field, current
+// HP, Elite, form, charges). Nothing the Companion holds is copied here.
+//
+// The new sheet is a MINION of the soul's commander, which is what keeps it off the party roster,
+// out of every Cast To Ally picker and off the DM's board — so the soul must answer to somebody
+// first. A Servant with no commander has nobody to be a minion of.
+// The seeding itself, shared by the one-soul press and the all-at-once one (CS-119). Returns
+// `{ status, error }` or `{ status: 201, character }` rather than answering, so the bulk route can
+// gather six answers into one.
+async function seedSoulSheet(user, grimm, key) {
+  const soul = (await db.query(
+    `SELECT edits, character_id, sheet_id FROM grimm_souls
+      WHERE user_id = $1 AND grimm_id = $2 AND soul_key = $3`, [user.id, grimm, key])).rows[0];
+  if (!soul) return { status: 404, error: "That soul is not on your roster — record it in the Companion first." };
+  if (soul.sheet_id) {
+    // An archived sheet is still its sheet (CS-117) — restoring gives the soul back the same one.
+    const kept = (await db.query(`SELECT archived FROM characters WHERE id = $1`, [soul.sheet_id])).rows[0];
+    return { status: 409, error: kept?.archived
+      ? "That soul's sheet is archived — restore it instead of making a second one."
+      : "That soul already has a sheet." };
+  }
+  if (!soul.character_id)
+    return { status: 400, error: "Assign it to a character first — a Servant's sheet answers to somebody." };
+
+  const commander = (await db.query(
+    `SELECT id, name, owner_character_id FROM characters
+      WHERE id = $1 AND user_id = $2 AND archived = false`, [soul.character_id, user.id])).rows[0];
+  if (!commander) return { status: 400, error: "The character it answers to is not one of yours." };
+  // ONE LEVEL, the CS-113 rule from the other side: the sheet will be a minion of the commander, and
+  // a minion cannot command minions.
+  if (commander.owner_character_id != null)
+    return { status: 400, error: `${commander.name} is a minion itself — minions do not command minions.` };
+
+  const vault = key.startsWith("vault:");
+  const edits = asJson(soul.edits);
+  let name, text = "";
+  if (vault) {
+    const g = GRIMM_DATA.grimms.find(x => x.id === grimm);
+    const s = (g?.servants || []).find(sv => statblock.vaultKey(sv.name) === key);
+    if (!s) return { status: 404, error: "That soul's note is not in the vault any more." };
+    name = s.name; text = s.text;
+  } else {
+    // A soul the player wrote: the Companion keeps the whole statblock in `edits`, name included.
+    name = String(edits.name || "").trim();
+    if (!name) return { status: 400, error: "That soul has no name to give a sheet." };
+  }
+
+  const { rows: count } = await db.query(
+    `SELECT count(*)::int AS n FROM characters WHERE user_id = $1 AND archived = false`, [user.id]);
+  if (count[0].n >= 24) return { status: 400, error: "That is enough characters for one account. Archive one to make room." };
+
+  const seed = statblock.servantSeed({ name, text, edits, vault });
+  const { rows: made } = await db.query(
+    `INSERT INTO characters (user_id, name, level, dream, sheet, owner_character_id)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [user.id, seed.name.slice(0, 60), seed.level, rules.DREAM_START,
+     JSON.stringify(seed.sheet), commander.id]);
+  const sheetRow = made[0];
+
+  // Claim the soul with a guarded UPDATE rather than a transaction (nothing in this server uses one):
+  // `sheet_id IS NULL` means two presses cannot both win, and the UNIQUE index backs it. If the
+  // other press won, the row just made is an orphan — archived, never deleted, the same bargain
+  // every retirement here makes — and the answer says so rather than handing back a second sheet.
+  const { rows: claimed } = await db.query(
+    `UPDATE grimm_souls SET sheet_id = $1, updated_at = now()
+      WHERE user_id = $2 AND grimm_id = $3 AND soul_key = $4 AND sheet_id IS NULL
+      RETURNING soul_key`, [sheetRow.id, user.id, grimm, key]);
+  if (!claimed.length) {
+    await db.query(`UPDATE characters SET archived = true WHERE id = $1`, [sheetRow.id]);
+    return { status: 409, error: "That soul was given a sheet a moment ago." };
+  }
+
+  await logEvent(sheetRow.id, user.id, "character.servant",
+    { grimm, soulKey: key, commanderId: commander.id, seededFrom: vault ? "vault" : "own" });
+  return { status: 201, character: publicCharacter(sheetRow) };
+}
+
+app.post("/api/grimms/souls/:grimm/:key/sheet", requireUser, async (req, res) => {
+  const { grimm, key } = req.params;
+  if (!GRIMM_ID.test(grimm) || !SOUL_KEY.test(key)) return res.status(400).json({ error: "Not a soul." });
+  const out = await seedSoulSheet(req.user, grimm, key);
+  res.status(out.status).json(out.error ? { error: out.error } : { character: out.character });
+});
+
+// Every Servant at once (CS-119 — Juan, 2026-12-01: "Can you convert all Servants into sheets?").
+// One press on a commander's Minions tab. It takes:
+//   · every soul already answering to THIS character that has no sheet, and
+//   · every soul answering to NOBODY yet, which it assigns to this character first — on a roster
+//     recorded before CS-113 that is all of them, and making the player assign six souls one at a
+//     time before they could press this would defeat the press.
+// It leaves alone a soul answering to another of the account's characters (that is somebody else's
+// Servant), and a soul whose sheet is archived (restore that one; a second sheet would be two souls).
+// The room is counted BEFORE anything is made, so it never stops half way at the 24-character limit.
+app.post("/api/grimms/souls/:grimm/sheets", requireUser, async (req, res) => {
+  const grimm = req.params.grimm;
+  if (!GRIMM_ID.test(grimm)) return res.status(400).json({ error: "Not a Grimm." });
+  const commanderId = parseInt(req.body?.characterId, 10) || 0;
+  const commander = (await db.query(
+    `SELECT id, name, owner_character_id FROM characters
+      WHERE id = $1 AND user_id = $2 AND archived = false`, [commanderId, req.user.id])).rows[0];
+  if (!commander) return res.status(400).json({ error: "That is not your character." });
+  if (commander.owner_character_id != null)
+    return res.status(400).json({ error: `${commander.name} is a minion itself — minions do not command minions.` });
+
+  const { rows: todo } = await db.query(
+    `SELECT soul_key, character_id FROM grimm_souls
+      WHERE user_id = $1 AND grimm_id = $2 AND sheet_id IS NULL
+        AND (character_id = $3 OR character_id IS NULL) ORDER BY soul_key`,
+    [req.user.id, grimm, commander.id]);
+  if (!todo.length) return res.json({ made: [], skipped: [] });
+
+  const { rows: count } = await db.query(
+    `SELECT count(*)::int AS n FROM characters WHERE user_id = $1 AND archived = false`, [req.user.id]);
+  if (count[0].n + todo.length > 24)
+    return res.status(400).json({ error: `That is ${todo.length} new sheets, and you have room for ${Math.max(0, 24 - count[0].n)}. Archive ${count[0].n + todo.length - 24} character${count[0].n + todo.length - 24 === 1 ? "" : "s"} first.` });
+
+  const made = [], skipped = [];
+  for (const s of todo) {
+    if (s.character_id == null)
+      await db.query(`UPDATE grimm_souls SET character_id = $1, updated_at = now()
+                       WHERE user_id = $2 AND grimm_id = $3 AND soul_key = $4 AND character_id IS NULL`,
+        [commander.id, req.user.id, grimm, s.soul_key]);
+    const out = await seedSoulSheet(req.user, grimm, s.soul_key);
+    if (out.character) made.push({ soulKey: s.soul_key, id: out.character.id, name: out.character.name });
+    else skipped.push({ soulKey: s.soul_key, error: out.error });
+  }
+  res.status(made.length ? 201 : 200).json({ made, skipped });
 });
 
 // ── The Grimm Slots, live ───────────────────────────────────────────────
@@ -1768,6 +1991,17 @@ const parseSheet = row => {
 function publicCharacter(row) {
   return {
     id: row.id, ownerId: row.user_id, name: row.name,
+    // Whose minion this sheet is, or null for a character in its own right (CS-113). The sheet's
+    // own list is the only thing that reads it: a minion stays in `/api/characters` because you
+    // still have to be able to open it, and this is what lets the picker group it under its
+    // commander instead of listing it as an equal.
+    ownerCharacterId: row.owner_character_id ?? null,
+    // Whether this sheet IS a Servant (CS-115), and which soul. Present only where the query joined
+    // it — the account's list, which is the one the sheet reads it from. Every other route leaves it
+    // `undefined` rather than claiming `null`, so a save response can never tell the sheet that a
+    // Servant has stopped being one. See `isServant` in sheet/js/view.js.
+    ...(row.servant_soul_key !== undefined ? { servantSoul: row.servant_soul_key
+      ? { grimmId: row.servant_grimm_id, soulKey: row.servant_soul_key } : null } : {}),
     level: row.level, dream: row.dream, fate: row.fate,
     honor: { order: row.honor_order, chaos: row.honor_chaos },
     morality: { good: row.morality_good, evil: row.morality_evil },
@@ -1906,9 +2140,112 @@ const int = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 const CHAR_NAME = /^.{1,60}$/;
 
 app.get("/api/characters", requireUser, async (req, res) => {
+  // `servant_*` says whether this sheet IS a Servant — derived from the soul that points at it
+  // (`grimm_souls.sheet_id`, CS-115) rather than stored on the character, so there is one fact and
+  // nothing that can disagree with it. `sheet_id` is UNIQUE, so the join is at most one row each.
   const { rows } = await db.query(
-    `SELECT * FROM characters WHERE user_id = $1 AND archived = false ORDER BY id`, [req.user.id]);
+    `SELECT c.*, gs.grimm_id AS servant_grimm_id, gs.soul_key AS servant_soul_key
+       FROM characters c
+       LEFT JOIN grimm_souls gs ON gs.sheet_id = c.id
+      WHERE c.user_id = $1 AND c.archived = false ORDER BY c.id`, [req.user.id]);
   res.json({ characters: rows.map(publicCharacter) });
+});
+
+// ── Minions: a sheet that answers to another sheet (CS-113) ─────────────
+// Both sides have to be the caller's own, which is the whole security model here: a minion is a
+// relation between two rows one account already owns, so there is nothing to leak and nothing to
+// take. The interesting rules are the three refusals.
+app.put("/api/characters/:id/owner", requireUser, async (req, res) => {
+  const id = parseInt(req.params.id, 10) || 0;
+  const raw = req.body?.ownerCharacterId;
+  const ownerId = raw == null || raw === "" ? null : parseInt(raw, 10) || 0;
+
+  const { rows: mine } = await db.query(
+    `SELECT id, name, owner_character_id FROM characters
+      WHERE user_id = $1 AND archived = false`, [req.user.id]);
+  const me = mine.find(c => c.id === id);
+  if (!me) return res.status(404).json({ error: "That is not your character." });
+
+  // A Servant's own sheet (CS-115) moves with its SOUL and only through the soul's link — one door,
+  // so the soul and its sheet can never answer to two different characters. Freeing it here would
+  // also make it nobody's minion, which is a ticket onto the party roster as an eighth player.
+  const servant = (await db.query(
+    `SELECT 1 FROM grimm_souls WHERE sheet_id = $1 AND user_id = $2`, [id, req.user.id])).rows.length;
+  if (servant)
+    return res.status(400).json({ error: `${me.name} is a Servant — it answers to whoever its soul does. Reassign the soul instead.` });
+
+  if (ownerId != null) {
+    const owner = mine.find(c => c.id === ownerId);
+    if (!owner) return res.status(400).json({ error: "That commander is not one of your characters." });
+    // 1. A sheet cannot be its own minion.
+    if (ownerId === id) return res.status(400).json({ error: "A character cannot be its own minion." });
+    // 2. ONE LEVEL. A minion may not command minions — a chain is not a thing anyone asked for, and
+    //    the Minions tab draws one list, not a tree.
+    if (owner.owner_character_id != null)
+      return res.status(400).json({ error: `${owner.name} is a minion itself — minions do not command minions.` });
+    // 3. And the sheet being handed over must not already be somebody's commander, for the same
+    //    reason from the other end.
+    if (mine.some(c => c.owner_character_id === id))
+      return res.status(400).json({ error: `${me.name} commands minions of its own — free those first.` });
+  }
+
+  await db.query(`UPDATE characters SET owner_character_id = $1, updated_at = now() WHERE id = $2`,
+    [ownerId, id]);
+  await logEvent(id, req.user.id, ownerId == null ? "character.freed" : "character.minion",
+    { ownerCharacterId: ownerId });
+  const { rows } = await db.query(`SELECT * FROM characters WHERE id = $1`, [id]);
+  res.json({ character: publicCharacter(rows[0]) });
+});
+
+// ── A commander levels their own Servant (CS-116) ───────────────────────
+// Level is otherwise the DM's alone (`PUT /level` below). A Servant's level is different: it moves
+// when its commander spends Soul Shards at a long rest (Gate of Caelum), which is the player's own
+// bookkeeping. Juan, 2026-12-01: "Yes, up to the cap."
+//
+// So this route is narrow on purpose, and every refusal is a sentence the player can act on:
+//  - only a sheet a soul points at (a Servant), owned by the caller, with a living commander;
+//  - only an ADVENTURER SOUL — a Legendary Summon (Silence) has no class level, so its CR does not
+//    follow from its level and the cap cannot be read off it; that stays with the DM;
+//  - only up to `servantLevelCap(commander)`, the last level whose Adventurer CR is within the
+//    commander's Max Servant CR. A step DOWN is always allowed, so a soul stranded above the cap
+//    (a commander who lost a level) can be brought back under it.
+// It writes the column and nothing else: no unlock tokens (a Servant sheet has no classes to walk
+// through) and no Honor or Morality (a Servant has none). Max HP and features stay typed numbers —
+// the sheet says so where the button is.
+app.put("/api/characters/:id/servant-level", requireUser, async (req, res) => {
+  const id = parseInt(req.params.id, 10) || 0;
+  const level = req.body?.level;
+  if (!int(level, 1, 20)) return res.status(400).json({ error: "Level is 1 to 20." });
+
+  const { rows: mine } = await db.query(
+    `SELECT * FROM characters WHERE id = $1 AND user_id = $2 AND archived = false`, [id, req.user.id]);
+  const row = mine[0];
+  if (!row) return res.status(404).json({ error: "That is not your character." });
+
+  const soul = (await db.query(
+    `SELECT grimm_id, soul_key FROM grimm_souls WHERE sheet_id = $1 AND user_id = $2`,
+    [id, req.user.id])).rows[0];
+  if (!soul) return res.status(400).json({ error: `${row.name} is not a Servant — its level is your DM's to set.` });
+
+  const sv = parseSheet(row).servant || {};
+  if (sv.classLevel == null)
+    return res.status(400).json({ error: `${row.name} has no class level, so its CR does not follow from its level. Your DM sets this one.` });
+
+  const commander = row.owner_character_id == null ? null : (await db.query(
+    `SELECT id, name, level FROM characters WHERE id = $1 AND user_id = $2 AND archived = false`,
+    [row.owner_character_id, req.user.id])).rows[0];
+  if (!commander) return res.status(400).json({ error: `${row.name} answers to nobody yet — link its soul to a commander first.` });
+
+  const top = rules.servantLevelCap(commander.level);
+  if (level > row.level && level > top)
+    return res.status(400).json({ error: `Level ${level} is CR ${rules.adventurerCr(level)} — above ${commander.name}'s Max Servant CR of ${rules.maxServantCr(commander.level)}. The highest it can go is level ${top}.` });
+  if (level === row.level) return res.json({ character: publicCharacter(row) });
+
+  const { rows } = await db.query(
+    `UPDATE characters SET level = $1, updated_at = now() WHERE id = $2 RETURNING *`, [level, id]);
+  await logEvent(id, req.user.id, "level.servant",
+    { from: row.level, to: level, commanderId: commander.id, cap: top });
+  res.json({ character: publicCharacter(rows[0]) });
 });
 
 app.post("/api/characters", requireUser, async (req, res) => {
@@ -1945,7 +2282,12 @@ async function partyBoard() {
             (SELECT a.normal <> '' FROM character_art a WHERE a.character_id = c.id) AS has_art,
             (SELECT a.hurt   <> '' FROM character_art a WHERE a.character_id = c.id) AS has_hurt_art
        FROM characters c JOIN users u ON u.id = c.user_id
-      WHERE c.archived = false ORDER BY u.display_name, c.id`);
+      -- A minion is not a party card (CS-113, closed by CS-115). The board was the one reader of
+      -- the party that CS-113 missed: GRANTABLE learned to leave minions out, and this did not, so
+      -- six Servant sheets would have stood beside the seven players as their equals on the DM's
+      -- own table. A minion is reached through its commander, here as everywhere else.
+      WHERE c.archived = false AND c.owner_character_id IS NULL
+      ORDER BY u.display_name, c.id`);
 
   // Every open granted effect at the table, in one query rather than one per card. They are handed
   // to the engine, not merely counted: a board that showed AC 10 beside a sheet showing AC 12 would
@@ -2001,11 +2343,102 @@ async function partyBoard() {
                         left: l.left, total: l.total, base: l.base, temp: l.temp };
     cards.push(card);
   }
+  await attachMinions(cards, byCharacter);
   return cards;
+}
+
+// ── A commander's minions, for the initiative board's sub-turns (CS-118) ─
+// Juan, 2026-12-01: "if a character has minions they show up as a sub turn below them" — and, asked:
+//   · WHICH: Servants only while the Companion has them ON THE FIELD; every other minion sheet always.
+//   · WHOSE HP: a Servant's on-field hit points are the Companion's. The board SHOWS them and never
+//     writes them (`hpOwner: "companion"`); a plain minion sheet is a sheet, so it is hurt through its
+//     own vitals exactly as a player is.
+//   · WHEN: they act on their commander's turn, straight after them — so they are not places in the
+//     order and the turn pointer never lands on one. They ride on the commander's card instead.
+// A Servant's MAXIMUM on the field is not here, on purpose: it moves with the Elite and with how many
+// of the party are missing, and both of those live only in the Companion's browser. A guessed maximum
+// would be a wrong bar; the current number alone is a true one.
+// A vault Servant's own painting: the first image in its note, which is where the Companion takes its
+// face from too. Relative to `grimms/`, so it is handed out as `../grimms/…` — a path the board's and
+// the room's `imgSrc` pass through untouched, rather than prefixing it with `sheet/` like a plate.
+const servantArt = (grimmId, soulKey) => {
+  if (!String(soulKey).startsWith("vault:")) return "";
+  const sv = (GRIMM_DATA.grimms.find(g => g.id === grimmId)?.servants || [])
+    .find(s => statblock.vaultKey(s.name) === soulKey);
+  const m = /!\[[^\]]*\]\(([^)\s]+)\)/.exec(sv?.text || "");
+  return m && !/^(https?:|\/|\.\.)/.test(m[1]) ? `../grimms/${m[1]}` : "";
+};
+
+async function attachMinions(cards, granted) {
+  for (const c of cards) c.minions = [];
+  const ids = cards.map(c => c.id);
+  if (!ids.length) return;
+  const byId = new Map(cards.map(c => [c.id, c]));
+
+  const { rows: sheets } = await db.query(
+    `SELECT c.*, gs.state AS soul_state, gs.grimm_id AS soul_grimm, gs.soul_key
+       FROM characters c LEFT JOIN grimm_souls gs ON gs.sheet_id = c.id
+      WHERE c.archived = false AND c.owner_character_id = ANY($1::int[]) ORDER BY c.id`, [ids]);
+  for (const r of sheets) {
+    const ch = forRules(r, granted.get(r.id) || []);
+    const conditions = (Array.isArray(ch.conditions) ? ch.conditions : [])
+      .map(x => typeof x === "string" ? x : x?.name).filter(Boolean);
+    const base = { charId: r.id, name: r.name, portrait: ch.portrait || "", ac: rules.armorClass(ch), conditions };
+    if (r.soul_state == null) {
+      byId.get(r.owner_character_id)?.minions.push({ ...base, key: `c${r.id}`, kind: "sheet",
+        hpOwner: "sheet", hp: ch.hp, maxHp: rules.maxHp(ch), tempHp: ch.tempHp || 0 });
+      continue;
+    }
+    const s = asJson(r.soul_state);
+    if (!s.out) continue;
+    byId.get(r.owner_character_id)?.minions.push({ ...base, key: `c${r.id}`, kind: "servant",
+      portrait: base.portrait || servantArt(r.soul_grimm, r.soul_key),
+      hpOwner: "companion", hp: s.hp == null ? null : Number(s.hp) || 0, maxHp: null, tempHp: 0,
+      elite: !!s.elite, form: s.form || "" });
+  }
+
+  // On-field souls with no sheet of their own (or one put away in the archive): named and armoured
+  // from their note, by the same reader that seeds a sheet, so the two cannot disagree.
+  const { rows: souls } = await db.query(
+    `SELECT gs.grimm_id, gs.soul_key, gs.character_id, gs.edits, gs.state
+       FROM grimm_souls gs LEFT JOIN characters sc ON sc.id = gs.sheet_id
+      WHERE gs.character_id = ANY($1::int[]) AND (gs.sheet_id IS NULL OR sc.archived = true)
+      ORDER BY gs.soul_key`, [ids]);
+  for (const r of souls) {
+    const s = asJson(r.state);
+    if (!s.out) continue;
+    const vault = r.soul_key.startsWith("vault:");
+    const edits = asJson(r.edits);
+    const note = vault ? (GRIMM_DATA.grimms.find(g => g.id === r.grimm_id)?.servants || [])
+      .find(sv => statblock.vaultKey(sv.name) === r.soul_key) : null;
+    const name = vault ? note?.name : String(edits.name || "").trim();
+    if (!name) continue;
+    const seed = statblock.servantSeed({ name, text: note?.text || "", edits, vault });
+    byId.get(r.character_id)?.minions.push({ key: `s:${r.grimm_id}:${r.soul_key}`, kind: "servant",
+      charId: null, name, portrait: servantArt(r.grimm_id, r.soul_key),
+      ac: Number(seed.sheet.ac) || null, conditions: [],
+      hpOwner: "companion", hp: s.hp == null ? null : Number(s.hp) || 0, maxHp: null, tempHp: 0,
+      elite: !!s.elite, form: s.form || "" });
+  }
+  // The Elite first, then the rest of the field, then the sheets that are always there.
+  const rank = m => m.kind === "servant" ? (m.elite ? 0 : 1) : 2;
+  for (const c of cards) c.minions.sort((a, b) => rank(a) - rank(b));
 }
 // Registered BEFORE "/api/characters/:id", or ":id" would swallow "party" and answer 404 for the DM.
 app.get("/api/characters/party", requireUser, requireDm, async (req, res) =>
   res.json({ party: await partyBoard() }));
+
+// The archived characters on the caller's account — what the sheet's Archived list offers back
+// (CS-117). Before ":id" for the same reason as "party". `servant` says the sheet is a soul's
+// (CS-115); the soul keeps pointing at it while it is put away, so a restore gives the SAME sheet back.
+app.get("/api/characters/archived", requireUser, async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT c.id, c.name, c.level, c.owner_character_id, c.updated_at, gs.soul_key AS servant
+       FROM characters c LEFT JOIN grimm_souls gs ON gs.sheet_id = c.id
+      WHERE c.user_id = $1 AND c.archived = true ORDER BY c.updated_at DESC, c.id`, [req.user.id]);
+  res.json({ characters: rows.map(r => ({ id: r.id, name: r.name, level: r.level,
+    ownerCharacterId: r.owner_character_id ?? null, servant: !!r.servant, archivedAt: r.updated_at })) });
+});
 
 app.get("/api/characters/:id", requireUser, async (req, res) => {
   const row = await loadCharacter(req.params.id, req.user);
@@ -2060,16 +2493,51 @@ app.put("/api/characters/:id", requireUser, SHEET_JSON, async (req, res) => {
   res.json({ character: publicCharacter(rows[0]) });
 });
 
+// Archived, never deleted — the same bargain the map makes with a mis-dropped pin. (CS-117 put a
+// button on it; the route itself is older.)
+//
+// A COMMANDER TAKES ITS MINIONS WITH IT, both ways. Archiving Salomon and leaving six sheets answering
+// to a character nobody can open would strand them — no commander in the picker to group them under,
+// no Minions tab to reach them from. So they go away together and come back together.
+// A minion on its own may be archived freely; a Servant's sheet keeps its soul's link while it is
+// away, so the Companion simply falls back to the soul's note until it is restored.
+// Restoring a minion whose commander is still archived is refused — it would come back answering to
+// somebody who is not there.
 app.post("/api/characters/:id/archive", requireUser, async (req, res) => {
   const row = await loadCharacter(req.params.id, req.user);
   if (!row) return res.status(404).json({ error: "No such character." });
   if (row.user_id !== req.user.id && req.user.role !== "dm")
     return res.status(403).json({ error: "Not your character." });
   const archived = req.body?.archived !== false;
-  // Archived, never deleted — the same bargain the map makes with a mis-dropped pin.
-  await db.query(`UPDATE characters SET archived = $1, updated_at = now() WHERE id = $2`, [archived, row.id]);
-  await logEvent(row.id, req.user.id, archived ? "character.archived" : "character.restored");
-  res.json({ ok: true });
+
+  if (!archived && row.owner_character_id != null) {
+    const owner = (await db.query(`SELECT name, archived FROM characters WHERE id = $1`,
+      [row.owner_character_id])).rows[0];
+    if (owner?.archived)
+      return res.status(400).json({ error: `${row.name} answers to ${owner.name}, who is archived. Restore ${owner.name} instead — ${row.name} comes back with them.` });
+  }
+  // Its minions in the state they are about to LEAVE — so a restore brings back the archived ones,
+  // and an archive takes the live ones.
+  const { rows: minions } = await db.query(
+    `SELECT id FROM characters WHERE owner_character_id = $1 AND archived = $2`, [row.id, !archived]);
+  const ids = [row.id, ...minions.map(m => m.id)];
+
+  // The 24-character guard counts unarchived rows, so a restore has to fit inside it, all of it.
+  if (!archived) {
+    const { rows: count } = await db.query(
+      `SELECT count(*)::int AS n FROM characters WHERE user_id = $1 AND archived = false`, [row.user_id]);
+    if (count[0].n + ids.length > 24)
+      return res.status(400).json({ error: `That would make ${count[0].n + ids.length} characters — the limit is 24. Archive ${count[0].n + ids.length - 24} first.` });
+  }
+
+  await db.query(`UPDATE characters SET archived = $1, updated_at = now() WHERE id = ANY($2::int[])`,
+    [archived, ids]);
+  await logEvent(row.id, req.user.id, archived ? "character.archived" : "character.restored",
+    minions.length ? { minions: minions.map(m => m.id) } : {});
+  for (const m of minions)
+    await logEvent(m.id, req.user.id, archived ? "character.archived" : "character.restored",
+      { withCommander: row.id });
+  res.json({ ok: true, count: ids.length });
 });
 
 app.get("/api/characters/:id/events", requireUser, async (req, res) => {
@@ -2589,17 +3057,37 @@ app.get("/api/conditions", requireUser, (req, res) => res.json({
 // Who may be granted to. The player's answer to the DM's party board, and deliberately much
 // thinner: names and faces, no stats. A DM's own characters are not on it — they are the NPCs and
 // the monsters, and a player's seal does not reach them from here.
+// ⚠️ A MINION IS NOT ON IT EITHER (CS-113). The moment a minion became an ordinary `characters`
+// row it would otherwise have appeared in every player's Cast To Ally picker and on the party
+// roster — so a necromancer with six souls would have buried the seven actual players in a list
+// nobody could use. A minion is reached through its commander's Minions tab and nowhere else.
 const GRANTABLE = `FROM characters c JOIN users u ON u.id = c.user_id
-                   WHERE c.archived = false AND u.role <> 'dm'`;
+                   WHERE c.archived = false AND u.role <> 'dm'
+                     AND c.owner_character_id IS NULL`;
 
 app.get("/api/party/roster", requireUser, async (req, res) => {
   const { rows } = await db.query(
     `SELECT c.id, c.name, c.user_id, u.display_name, c.sheet ${GRANTABLE} ORDER BY u.display_name, c.id`);
-  res.json({ roster: rows.map(r => {
-    const s = safeJson(r.sheet);
-    return { id: r.id, name: r.name, player: r.display_name,
-             portrait: s.portrait || "", mine: r.user_id === req.user.id };
-  }) });
+  // …EXCEPT YOUR OWN (Juan, 2026-12-01: a commander "should be able" to buff their own Servant).
+  // The caller's minions ride along, each saying whose it is, and the picker offers one only when
+  // its commander is the one casting. Nobody else's minions are ever sent: the roster is still the
+  // table, and six souls are still not six players.
+  const { rows: minions } = await db.query(
+    `SELECT c.id, c.name, c.sheet, c.owner_character_id, gs.soul_key AS servant
+       FROM characters c
+       JOIN characters o ON o.id = c.owner_character_id AND o.archived = false
+       LEFT JOIN grimm_souls gs ON gs.sheet_id = c.id
+      WHERE c.user_id = $1 AND c.archived = false ORDER BY c.id`, [req.user.id]);
+  res.json({ roster: [
+    ...rows.map(r => {
+      const s = safeJson(r.sheet);
+      return { id: r.id, name: r.name, player: r.display_name,
+               portrait: s.portrait || "", mine: r.user_id === req.user.id };
+    }),
+    ...minions.map(r => ({ id: r.id, name: r.name, player: req.user.display_name || "",
+      portrait: safeJson(r.sheet).portrait || "", mine: true,
+      ownerCharacterId: r.owner_character_id, servant: !!r.servant })),
+  ] });
 });
 
 const CAST_TARGETS_MAX = 8;
@@ -2628,9 +3116,16 @@ app.post("/api/effects", requireUser, async (req, res) => {
   if (ids.length > CAST_TARGETS_MAX)
     return res.status(400).json({ error: `One cast reaches ${CAST_TARGETS_MAX} characters.` });
 
-  // Every target has to be grantable on its own terms — not archived, and not the DM's.
-  const { rows: ok } = await db.query(
+  // Every target has to be grantable on its own terms — not archived, and not the DM's — or be one
+  // of the CASTER's own minions (a Servant included). Only the caster's: Salomon's seal reaches his
+  // Servants, not Solomon's, and not the ones answering to his other character.
+  const { rows: table } = await db.query(
     `SELECT c.id, c.name ${GRANTABLE} AND c.id = ANY($1::int[])`, [ids]);
+  const { rows: own } = await db.query(
+    `SELECT c.id, c.name FROM characters c
+      WHERE c.id = ANY($1::int[]) AND c.archived = false
+        AND c.user_id = $2 AND c.owner_character_id = $3`, [ids, req.user.id, caster.id]);
+  const ok = [...table, ...own];
   if (ok.length !== ids.length)
     return res.status(400).json({ error: "One of those isn't a character you can grant to." });
 
@@ -3072,6 +3567,12 @@ function cleanCounters(list) {
     n: iNum(c?.n, 0, 999, 0),
     max: c?.max == null || c?.max === "" ? null : iNum(c.max, 1, 99, 1),
     why: iStr(c?.why, 160),
+    // Whether the ROOM's screen carries this one. Off by default, and deliberately so: most of what
+    // a board counts is the DM's own bookkeeping — how many cultists are left to chant, how many
+    // times it has eaten — and belongs on his side of the table. A Break Gauge or a breath pool is
+    // the exception that matters, because a gauge the party cannot see is a gauge they cannot aim
+    // at. So it is revealed one counter at a time, by the same kind of click that reveals an AC.
+    show: !!c?.show,
   })).filter(c => c.name);
 }
 
@@ -3252,6 +3753,10 @@ function cleanInit(body) {
       // row, by the same click that reveals its AC.
       hp: ["words", "numbers", "none"].includes(show.hp) ? show.hp : "words",
       conditions: show.conditions !== false,
+      // The master over every counter a row has revealed, exactly as `ac` is the master over every
+      // AC. On by default, since a counter is hidden until its own chip says otherwise — this is
+      // the one switch that takes the lot back off the wall without touching twelve rows.
+      counters: show.counters !== false,
       splash: show.splash !== false,
       // A switch of its own, because the party's paintings and the monsters' are not the same
       // decision: a DM may want the party raised on the wall and the monster left a silhouette.
@@ -3316,6 +3821,8 @@ function initRows(state, party) {
       abilities: p.abilities, prof: p.prof, passivePerception: p.passivePerception,
       spellSlots: p.spellSlots, slotsReset: p.slotsReset,
       inspiration: (p.inspiration || []).length,
+      // Their minions, acting on this turn (CS-118). Carried on the row, never a row of their own.
+      minions: p.minions || [],
     };
   });
   // Highest first; nobody who has not rolled yet is above somebody who has; ties keep the order the
@@ -3353,6 +3860,7 @@ function initPlayerView(state, party, libArt = new Map()) {
   return {
     round: state.round, inCombat: state.inCombat, turnId: state.turnId,
     show: { portraits: show.portraits, ac: show.ac, conditions: show.conditions, hp: show.hp,
+            counters: show.counters !== false,
             splash: show.splash !== false, splashNpc: show.splashNpc !== false,
             stats: show.stats !== false },
     // An event is a place in the order, not a creature: a number and a line of text. Everything the
@@ -3362,7 +3870,7 @@ function initPlayerView(state, party, libArt = new Map()) {
       id: r.id, kind: "event", name: r.name, player: "",
       init: r.init, down: false, img: "", slot: 0, slots: 1,
       splash: null, full: "", stats: null, wounds: 0, bloodied: false,
-      ac: null, hp: null, conditions: [],
+      ac: null, hp: null, conditions: [], counters: [],
     } : ({
       id: r.id, kind: r.kind, name: r.name, player: r.kind === "pc" ? r.player : "",
       init: r.init, down: r.down,
@@ -3432,10 +3940,29 @@ function initPlayerView(state, party, libArt = new Map()) {
         : show.hp === "numbers" ? { hp: r.hp, max: r.hpMax, temp: 0, word: hpWord(r.hp, r.hpMax) }
         : { word: hpWord(r.hp, r.hpMax) },
       conditions: show.conditions ? r.conditions.map(c => c.name) : [],
+      // The counters this row has REVEALED, and nothing else — left out rather than sent and hidden,
+      // like everything else on this screen. `why` is the DM's note to himself and stays on his
+      // board: nobody hovers a television, and the meaning of a gauge the party is chasing is
+      // something he says out loud. A revealed counter on an extra turn's slot cannot happen —
+      // `initTurns` empties them there, so the gauge hangs on the creature and not on each of its
+      // places in the order.
+      counters: show.counters !== false
+        ? (r.counters || []).filter(c => c.show).map(c => ({ name: c.name, n: c.n, max: c.max }))
+        : [],
       // What is left of its turn. On every row, because the question the table asks out loud is
       // "has it used its reaction yet" about the thing in front of them, not about whoever happens
       // to be acting — and a creature the room cannot see is not in this list at all.
       econ: r.econ || null,
+      // A player's minions, under them (CS-118). They are the party's, so the party's rules: numbers
+      // for hit points, AC by the same switch, a face by the same switch — and nothing a hidden row
+      // carries, since a hidden commander is not in this list at all.
+      minions: r.kind === "pc" ? (r.minions || []).map(m => ({
+        key: m.key, kind: m.kind, name: m.name, elite: !!m.elite, form: m.form || "",
+        img: show.portraits ? m.portrait : "",
+        hp: show.hp === "none" || m.hp == null ? null : { hp: m.hp, max: m.maxHp, temp: m.tempHp || 0 },
+        ac: show.ac ? m.ac : null,
+        conditions: show.conditions ? m.conditions : [],
+      })) : [],
     })),
   };
 }

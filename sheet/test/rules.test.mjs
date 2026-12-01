@@ -2867,6 +2867,264 @@ test("advantage is not a modifier and changes no total anywhere", () => {
   assert.deepEqual(R.grantedTurns(ch), []);
 });
 
+// ── Bundles, and the player's own advantage (CS-112) ────────────────────
+// A Rage is the fixture, because it is what the table actually asked for: a damage bonus, three
+// resistances and advantage on two scopes — six rows across two stores, one of which could not be
+// written at all before this.
+const RAGE = {
+  id: "b:rage", name: "Rage", rounds: 10,
+  effects: [
+    { kind: "modifier", target: "damage", amount: 3 },
+    { kind: "defence", dtype: "bludgeoning", standing: "resistant" },
+    { kind: "defence", dtype: "piercing", standing: "resistant" },
+    { kind: "defence", dtype: "slashing", standing: "resistant" },
+    { kind: "advantage", target: "ability:str" },
+    { kind: "advantage", target: "save:str" },
+  ],
+};
+// What app.js does when a bundle is applied, kept in one place so the tests exercise the real
+// engine rather than a convenient paraphrase of it.
+let n = 0;
+const mk = () => `t${++n}`;
+function applyBundle(ch, bundle, group = "bnd:t") {
+  const rows = R.bundleRows(ch, bundle, group, mk);
+  return { ...ch,
+    modifiers: [...(ch.modifiers || []), ...rows.modifiers],
+    defences: [...R.ownDefenceRecords(ch), ...rows.defences] };
+}
+
+test("a player's own advantage is read, scoped, and is not a number", () => {
+  const ch = pc({ modifiers: [
+    { id: "m1", kind: "advantage", target: "save:str", reason: "Rage", rounds: 10 },
+    { id: "m2", kind: "advantage", target: "vibes", reason: "Nonsense" },
+  ] });
+  const own = R.ownAdvantage(ch);
+  assert.equal(own.length, 1);                       // junk target dropped, as a grant's is
+  assert.equal(own[0].target, "save:str");
+  assert.equal(own[0].why, "Rage");
+  assert.equal(own[0].source, "own");
+  assert.equal(own[0].modifierId, "m1");
+  // It reaches a roll through the same door a granted one does...
+  assert.equal(R.advantageOn(ch, R.ADVANTAGE_SCOPES.save("str")).length, 1);
+  assert.equal(R.advantageOn(ch, R.ADVANTAGE_SCOPES.save("dex")).length, 0);
+  // ...and it is NOT a modifier: it carries a real target and no amount, so anything that summed
+  // it would quietly count a 0 against that target.
+  assert.deepEqual(R.contributions(R.activeModifiers(ch), "save:str"), []);
+});
+
+test("an own row with no kind at all is still a modifier — every sheet ever saved", () => {
+  // THE REGRESSION THAT MATTERS. `kind` was added by CS-112; not one saved sheet has it, so the
+  // default has to be "modifier" or every effect in the campaign would stop counting at once.
+  const ch = pc({ ac: 10, modifiers: [{ id: "m1", target: "ac", amount: 2, reason: "Shield of Faith" }] });
+  assert.equal(R.armorClass(ch), 12);
+  assert.equal(R.modifierTotal(R.activeModifiers(ch), "ac"), 2);
+  assert.deepEqual(R.ownAdvantage(ch), []);
+});
+
+test("own advantage does not disturb a derived amount", () => {
+  // `plainModifiers` feeds every derivation. An advantage row reaching it would read as a 0 on the
+  // ability it names and quietly lower what "my Charisma modifier" is worth.
+  const ch = pc({ abilities: { cha: 18 }, modifiers: [
+    { id: "m1", kind: "advantage", target: "ability:cha", reason: "Rage" },
+    { id: "m2", target: "ac", from: "cha", times: 1, reason: "Aura" },
+  ] });
+  assert.equal(R.deriveValue(ch, "cha"), 4);
+  assert.equal(R.modifierAmount(ch, { from: "cha", times: 1 }), 4);
+});
+
+test("a bundle's authored lines are cleaned, and junk cannot reach a sheet", () => {
+  assert.deepEqual(R.cleanBundleEffect({ kind: "modifier", target: "ac", amount: 2 }),
+    { kind: "modifier", target: "ac", amount: 2 });
+  assert.deepEqual(R.cleanBundleEffect({ kind: "advantage", target: "save:str" }),
+    { kind: "advantage", target: "save:str" });
+  assert.deepEqual(R.cleanBundleEffect({ kind: "defence", dtype: "Slashing", standing: "resistant" }),
+    { kind: "defence", dtype: "slashing", standing: "resistant" });
+  // ⚠️ Vulnerability is ALLOWED here and refused by `cleanBenefit`, and the difference is the point:
+  // a seal handing an ally one is nobody's benefit, a player writing one about themselves is a
+  // drawback they are choosing to track.
+  assert.equal(R.cleanBundleEffect({ kind: "defence", dtype: "fire", standing: "vulnerable" })?.standing,
+    "vulnerable");
+  // And the refusals.
+  assert.equal(R.cleanBundleEffect({ kind: "modifier", target: "vibes", amount: 2 }), null);
+  assert.equal(R.cleanBundleEffect({ kind: "advantage", target: "vibes" }), null);
+  assert.equal(R.cleanBundleEffect({ kind: "defence", dtype: "sarcasm", standing: "resistant" }), null);
+  assert.equal(R.cleanBundleEffect({ kind: "modifier", target: "ac", amount: 0 }), null);
+  assert.equal(R.cleanBundleEffect({ kind: "modifier", target: "ac", amount: 99 }), null);
+  assert.equal(R.cleanBundleEffect(null), null);
+});
+
+test("a bundle needs a name and one line that works", () => {
+  assert.equal(R.cleanBundle({ name: "", effects: [{ kind: "modifier", target: "ac", amount: 1 }] }), null);
+  assert.equal(R.cleanBundle({ name: "Empty", effects: [] }), null);
+  assert.equal(R.cleanBundle({ name: "Junk", effects: [{ kind: "modifier", target: "vibes" }] }), null);
+  const ok = R.cleanBundle(RAGE);
+  assert.equal(ok.name, "Rage");
+  assert.equal(ok.rounds, 10);
+  assert.equal(ok.effects.length, 6);
+  // A duration off the ladder is not a duration.
+  assert.equal(R.cleanBundle({ ...RAGE, rounds: 7 }).rounds, null);
+  assert.equal(R.cleanBundles([RAGE, { name: "", effects: [] }]).length, 1);
+});
+
+test("one bundle becomes rows in the two stores that already hold them", () => {
+  const rows = R.bundleRows(pc(), RAGE, "bnd:x", mk);
+  // Modifiers and advantage go to `modifiers`; resistances go to `defences`. Nothing invents a
+  // third store, which is what lets the round clock and End combat reach all of it untouched.
+  assert.equal(rows.modifiers.length, 3);
+  assert.equal(rows.defences.length, 3);
+  assert.equal(rows.modifiers.filter(m => m.kind === "advantage").length, 2);
+  assert.equal(rows.modifiers.filter(m => m.kind === "modifier").length, 1);
+  // Every row of one application shares the group AND the clock — that is what makes "it ended" one
+  // fact rather than six that drift apart.
+  for (const r of [...rows.modifiers, ...rows.defences]) {
+    assert.equal(r.group, "bnd:x");
+    assert.equal(r.groupName, "Rage");
+    assert.equal(r.rounds, 10);
+    assert.equal(r.active, true);
+  }
+  assert.equal(rows.defences[0].why, "Rage");
+  assert.equal(rows.modifiers[0].reason, "Rage");
+});
+
+test("a Rage actually moves the numbers, all six lines of it", () => {
+  const before = pc({ ac: 10, abilities: { str: 16 } });
+  // Nothing before it: this is the state CS-112 found.
+  assert.equal(R.modifierTotal(R.activeModifiers(before), "damage"), 0);
+  assert.equal(R.defence(before, "slashing"), null);
+  assert.equal(R.advantageOn(before, R.ADVANTAGE_SCOPES.save("str")).length, 0);
+
+  const ch = applyBundle(before, RAGE, "bnd:rage");
+  assert.equal(R.modifierTotal(R.activeModifiers(ch), "damage"), 3);
+  for (const t of ["bludgeoning", "piercing", "slashing"])
+    assert.equal(R.defence(ch, t).standing, "resistant");
+  assert.equal(R.advantageOn(ch, R.ADVANTAGE_SCOPES.save("str")).length, 1);
+  assert.equal(R.advantageOn(ch, R.ADVANTAGE_SCOPES.ability("str")).length, 1);
+  // And it halves a hit, which is the whole reason a resistance is worth recording.
+  assert.equal(R.mitigate(ch, 20, { type: "slashing" }).dealt, 10);
+  // It did not reach anything it does not name.
+  assert.equal(R.defence(ch, "fire"), null);
+  assert.equal(R.armorClass(ch), 10);
+});
+
+test("a bundle is one handle, gathered from the rows themselves", () => {
+  const ch = applyBundle(pc(), RAGE, "bnd:rage");
+  const live = R.liveBundles(ch);
+  assert.equal(live.length, 1);
+  assert.equal(live[0].group, "bnd:rage");
+  assert.equal(live[0].name, "Rage");
+  assert.equal(live[0].count, 6);
+  assert.equal(live[0].modifiers.length, 1);
+  assert.equal(live[0].advantage.length, 2);
+  assert.equal(live[0].defences.length, 3);
+  // An effect written by hand belongs to no bundle and must not be swept into one.
+  const mixed = { ...ch, modifiers: [...ch.modifiers,
+    { id: "solo", target: "ac", amount: 1, reason: "Shield" }] };
+  assert.equal(R.liveBundles(mixed).length, 1);
+  assert.equal(R.liveBundles(mixed)[0].count, 6);
+  // Two applications of the same preset are two bundles, each with its own handle.
+  const twice = applyBundle(ch, RAGE, "bnd:second");
+  assert.equal(R.liveBundles(twice).length, 2);
+});
+
+test("ending a bundle takes back all of it and nothing else", () => {
+  const withSolo = applyBundle(
+    pc({ modifiers: [{ id: "solo", target: "ac", amount: 1, reason: "Shield of Faith" }],
+         defences: [{ id: "d0", type: "fire", standing: "resistant", why: "Ancestry", rounds: null }] }),
+    RAGE, "bnd:rage");
+  assert.equal(R.liveBundles(withSolo).length, 1);
+
+  const next = R.endBundle(withSolo, "bnd:rage");
+  const after = { ...withSolo, modifiers: next.modifiers, defences: next.defences };
+
+  // Gone from every reading.
+  assert.equal(R.liveBundles(after).length, 0);
+  assert.equal(R.modifierTotal(R.activeModifiers(after), "damage"), 0);
+  assert.equal(R.defence(after, "slashing"), null);
+  assert.equal(R.advantageOn(after, R.ADVANTAGE_SCOPES.save("str")).length, 0);
+
+  // The two stores are treated differently ON PURPOSE, and this is the assertion that pins it: a
+  // modifier is blanked in place so a breakdown can still say what a number was, a defence is
+  // removed outright because a stale resistance is one somebody acts on.
+  assert.equal(after.modifiers.filter(m => m.group === "bnd:rage").length, 3);
+  assert.equal(after.modifiers.filter(m => m.group === "bnd:rage" && m.active !== false).length, 0);
+  assert.equal(after.defences.filter(r => r.group === "bnd:rage").length, 0);
+
+  // And what the player wrote by hand is untouched.
+  assert.equal(R.armorClass(after), 11);
+  assert.equal(R.defence(after, "fire").standing, "resistant");
+});
+
+test("a bundle runs out on its own, because its rows are on the sheet's own clock", () => {
+  // The free win, and the reason advantage lives in `ch.modifiers` rather than an array of its own:
+  // nothing new had to be written to make a ten-round Rage expire.
+  const ch = applyBundle(pc(), { ...RAGE, rounds: 1 }, "bnd:rage");
+  assert.equal(R.advantageOn(ch, R.ADVANTAGE_SCOPES.save("str")).length, 1);
+
+  const mods = R.tickTimed(ch.modifiers, 1);
+  const defs = R.tickTimed(R.ownDefenceRecords(ch), 1);
+  const after = { ...ch, modifiers: mods.list,
+    defences: defs.list.filter(r => r && r.active !== false) };
+
+  assert.equal(R.advantageOn(after, R.ADVANTAGE_SCOPES.save("str")).length, 0);
+  assert.equal(R.modifierTotal(R.activeModifiers(after), "damage"), 0);
+  assert.equal(R.defence(after, "slashing"), null);
+  assert.equal(R.liveBundles(after).length, 0);
+  // The round that ended it can name all six, because every row carried the same clock.
+  assert.equal(mods.ended.length + defs.ended.length, 6);
+});
+
+// ── A Servant's Challenge Rating (CS-115) ───────────────────────────────
+// Transcribed from the vault's Adventurer's CR Table (Grimm Appendix), not invented: when this fails
+// the engine is wrong, not the test. Level 11 is CR 15 — what every one of Salomon's Servants says.
+test("an adventurer soul's CR is read off its level, exactly as the vault's table states it", () => {
+  const table = { 1: 1, 2: 3, 3: 4, 4: 6, 5: 7, 6: 8, 7: 10, 8: 11, 9: 13, 10: 14,
+                  11: 15, 12: 17, 13: 18, 14: 20, 15: 21, 16: 22, 17: 23, 18: 25, 19: 27, 20: 28 };
+  for (const [level, cr] of Object.entries(table))
+    assert.equal(R.adventurerCr(Number(level)), cr, `level ${level}`);
+  // Off the table is not a CR — not a 0, and not the nearest row.
+  assert.equal(R.adventurerCr(0), null);
+  assert.equal(R.adventurerCr(21), null);
+  assert.equal(R.adventurerCr(undefined), null);
+});
+
+test("the Max Servant CR is the commander's level plus proficiency bonus", () => {
+  // The Servant Roster's own number: "Salomon Lev'nali, level 11, PB +4 — Max Servant CR: 15".
+  assert.equal(R.maxServantCr(11), 15);
+  assert.equal(R.maxServantCr(1), 3);     // 1 + 2
+  assert.equal(R.maxServantCr(17), 23);   // 17 + 6
+  // And the roster's point: a level-11 soul sits exactly at a level-11 commander's cap.
+  assert.equal(R.adventurerCr(11), R.maxServantCr(11));
+});
+
+test("a commander can raise a Servant to the last level inside the cap, and no further", () => {
+  // CS-116. Salomon at 11 has a cap of CR 15: level 11 is CR 15, level 12 is CR 17 — so 11.
+  assert.equal(R.servantLevelCap(11), 11);
+  // Level 12 lifts the cap to 16, which still does not reach level 12's 17. A commander's level up
+  // does NOT always buy their Servants one — the table's steps are uneven.
+  assert.equal(R.servantLevelCap(12), 11);
+  assert.equal(R.servantLevelCap(13), 13);   // cap 18, exactly level 13
+  assert.equal(R.servantLevelCap(1), 2);     // cap 3, which is level 2's CR
+  assert.equal(R.servantLevelCap(20), 18);   // cap 26: level 19 is CR 27
+  // Whatever it returns is always inside the cap.
+  for (let l = 1; l <= 20; l++)
+    assert.ok(R.adventurerCr(R.servantLevelCap(l)) <= R.maxServantCr(l), `commander ${l}`);
+});
+
+test("a bundle's resistance never gets written back from an item or a seal", () => {
+  // THE CS-104 TRAP, reached through the new door. Applying a bundle rewrites `defences`, and if it
+  // built that list from `defenceRecords` it would copy a worn item's resistance onto the character,
+  // where it would outlive the armour. `applyBundle` here is exactly what app.js does.
+  const withItem = { ...pc(), granted: [{ id: 1, kind: "defence", label: "Ward", player: "Zeke",
+    payload: { dtype: "fire", standing: "resistant" }, rounds: 10 }] };
+  assert.equal(R.defence(withItem, "fire").standing, "resistant");   // the seal is holding it
+  assert.deepEqual(R.ownDefenceRecords(withItem), []);               // and it is not the sheet's
+
+  const after = applyBundle(withItem, RAGE, "bnd:rage");
+  // The granted fire resistance was NOT copied onto the sheet by the write.
+  assert.equal(after.defences.filter(r => r.type === "fire").length, 0);
+  assert.equal(after.defences.length, 3);
+});
+
 test("the four kinds keep to themselves when they arrive together", () => {
   const ch = granted([
     { id: 1, kind: "modifier", target: "ac", amount: 2, label: "A" },

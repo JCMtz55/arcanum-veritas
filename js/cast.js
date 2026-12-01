@@ -26,8 +26,22 @@ function castable() {
 function castTargetCap() {
   const sub = COMP_DATA.supportive?.subtypes?.[state.compSub];
   if (!sub) return { n: 1, says: "1", blurb: "" };
-  if (state.compSub === "Self")
-    return { n: 1, says: "1", blurb: "yourself only", selfOnly: true };
+  // Self reaches you and nobody else — UNLESS a Sigil widens the seal's reach. Civilization's Civic
+  // Ward says it in as many words: "the seal gains one more target within its range (a Self seal
+  // also reaches one ally within 30 feet)". So the bonus is read here too, and this early return
+  // used to skip it (the table, 2026-11-30): the complement handed out its extra targets on every
+  // other Ring and silently nothing on this one, which is the Ring it writes a clause FOR.
+  //
+  // `selfOnly` stays true only while the seal really is inward — `castPool` reads it to decide
+  // whether the picker may offer anybody else's character at all.
+  if (state.compSub === "Self") {
+    const bonus = sigilTargets(getTier(state.charLevel)) || 0;
+    const n = 1 + bonus;
+    return { n, says: String(n), selfOnly: !bonus,
+             blurb: bonus
+               ? `you +${bonus} all${bonus === 1 ? "y" : "ies"} within 30 ft — Sigil`
+               : "yourself only" };
+  }
   const i = sub.columns.indexOf("Targets");
   const row = sub.rows.find(r => r[0] === ORDINALS[state.slotLevel]);
   if (i < 0 || !row) {
@@ -64,10 +78,24 @@ function castSection() {
 // ⚠️ The Ally note in data.js still reads "You may be one of the targets" — Juan's ruling for the
 // app is that Ally reaches other players, so the picker does not offer you. The note is left as
 // written rather than quietly edited; it is a question for the rules, not for this file.
+//
+// YOUR OWN MINIONS (CS-117 — Juan, 2026-12-01: a commander "should be able" to buff their own
+// Servant). The roster sends the caller's minions too, each with `ownerCharacterId`, and they are
+// offered only when their commander is the one casting — Zenith appears under Salomon's cast, never
+// under Solomon's. They are allies, not you, so Ally, Aura and Ward reach them; Self reaches them only
+// once a Sigil has given it an ally's reach.
 function castPool() {
-  if (state.compSub === "Self") return CAST.roster.filter(r => r.mine);
-  if (state.compSub === "Ally") return CAST.roster.filter(r => !r.mine);
-  return CAST.roster;
+  const table = CAST.roster.filter(r => r.ownerCharacterId == null);
+  const minions = CAST.roster.filter(r => r.ownerCharacterId != null && r.ownerCharacterId === CAST.from);
+  // A Self seal is drawn inward, so it offers your own characters and nobody else's — until a Sigil
+  // gives it reach. Civic Ward's extra target on a Self seal is explicitly "one ally within 30
+  // feet", so once the cap has grown the picker has to be able to show that ally; filtering to
+  // `mine` regardless was the other half of the bug, and the reason the widened cap would have had
+  // nothing to spend itself on.
+  if (state.compSub === "Self")
+    return castTargetCap().selfOnly ? table.filter(r => r.mine) : [...table, ...minions];
+  if (state.compSub === "Ally") return [...table.filter(r => !r.mine), ...minions];
+  return [...table, ...minions];
 }
 
 // A face is how anybody at this table is actually recognised — the sheet, the DM's board and the
@@ -145,7 +173,8 @@ function renderCast() {
       const on = CAST.chosen.has(r.id);
       return `<button class="cast-t${on ? " on" : ""}${!on && full ? " dis" : ""}"
         onclick="toggleCastTarget(${r.id})" title="${escAttr(r.name)} — ${escAttr(r.player)}">
-        ${castPlate(r)}<b>${esc(r.name)}</b><i>${esc(r.mine ? "you" : r.player)}</i></button>`;
+        ${castPlate(r)}<b>${esc(r.name)}</b><i>${esc(r.ownerCharacterId != null
+          ? (r.servant ? "your Servant" : "your minion") : r.mine ? "you" : r.player)}</i></button>`;
     }).join("") || `<p class="hint">${state.compSub === "Ally"
       ? "No other player has a character yet — Ally reaches the rest of the table, not you."
       : "Nobody to cast at."}</p>`}</div>
@@ -160,7 +189,14 @@ function renderCast() {
     </div>`;
 }
 
-function setCastFrom(id) { CAST.from = Number(id) || null; }
+// Changing who casts changes whose minions are on offer, so a chosen minion of the previous caster
+// is let go rather than cast by somebody it does not answer to (the server would refuse it anyway).
+function setCastFrom(id) {
+  CAST.from = Number(id) || null;
+  for (const r of CAST.roster)
+    if (r.ownerCharacterId != null && r.ownerCharacterId !== CAST.from) CAST.chosen.delete(r.id);
+  renderCast();
+}
 
 function toggleCastTarget(id) {
   const cap = castTargetCap();

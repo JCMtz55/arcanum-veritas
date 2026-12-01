@@ -21,8 +21,8 @@ export { PORTRAITS, portraitUrl, fullArtUrl, portraitOf, artUrl } from "./plates
 // The effect-target menu lives in `targets.js` for the same reason: the server serves it to the
 // Arcanum builder, whose plain <script> files cannot import a module, and the server cannot import
 // this one. Re-exported because the sheet has always asked view.js for them.
-import { targetLabel, MOD_TARGETS } from "./targets.js";
-export { targetLabel, MOD_TARGETS };
+import { targetLabel, MOD_TARGETS, bundleEffectSays } from "./targets.js";
+export { targetLabel, MOD_TARGETS, bundleEffectSays };
 
 // Eight accents, every one of them already a token in the app's palette, so a character can look
 // like themselves without any of them looking out of place beside the rest of Ephemer.
@@ -99,7 +99,8 @@ function renderEmpty() {
     <form class="blank-form" data-act="create-form">
       <input class="txt" id="newName" maxlength="60" placeholder="Character name" required autocomplete="off">
       <button class="btn pri" type="submit">Create</button>
-    </form></div>`;
+    </form>
+    <p><button class="btn sm" data-act="char-archived">Archived characters…</button></p></div>`;
 }
 
 // ── the bar ─────────────────────────────────────────────────────────────
@@ -212,7 +213,14 @@ function renderLeft() {
     </div>`;
   };
 
+  // A Servant has six scores, not seven (CS-115). Dream is a player character's seventh ability, set
+  // by the DM on the account's own character — so on a soul's sheet it is not zero, it is absent,
+  // and the four skills that lean on it (Alter, Fabricate, Incept, Reveal) go with it.
+  const servant = isServant();
+  const shown = servant ? rules.ABILITIES.filter(id => id !== "dream") : rules.ABILITIES;
+
   const skills = rules.SKILLS
+    .filter(s => !servant || s.abilities[0] !== "dream")
     .filter(s => !q || s.name.toLowerCase().includes(q))
     .map(s => {
       const prof = ch.skills?.[s.id] || 0;
@@ -238,7 +246,7 @@ function renderLeft() {
 
   $("left").innerHTML = `
     <div class="zone-h"><h2>Scores</h2><span class="pbtag" title="Proficiency bonus">PB ${sign(pb)}</span></div>
-    <div class="abs">${rules.ABILITIES.map(ability).join("")}</div>
+    <div class="abs">${shown.map(ability).join("")}</div>
     <div class="legend"><i>mod</i><i>score</i><i></i><i>save</i></div>
 
     <div class="zone-h"><h2>Skills</h2>
@@ -259,20 +267,49 @@ function renderLeft() {
 // holding four unrelated things, and the Cognitive Arts are a family in their own right: the
 // Cognitions you know, Arcanum Veritas, your Ignitions and the Paragon path all answer to the same
 // three Arts. The Grimm is nobody's family but its own.
+// Eight now: Minions is its own (CS-113). It sits after Grimms because that is where the half of it
+// that is Servants comes from, and before Gear because what answers to you is nearer to you than
+// what you are carrying.
 const TABS = { combat: "Combat", spells: "Spells", dream: "Dream", arts: "Cognitive Arts",
-  grimm: "Grimms", gear: "Gear", character: "Character" };
-// What the strip prints, where the full name is too long to fit seven of them. The tooltip and the
+  grimm: "Grimms", minions: "Minions", gear: "Gear", character: "Character" };
+// What the strip prints, where the full name is too long to fit eight of them. The tooltip and the
 // aria-label keep the real name, so only the width is abbreviated and never the meaning.
 const TAB_SHORT = { arts: "Arts" };
 const TAB_ICON = { combat: "attack", spells: "spells", dream: "dream", arts: "cognition",
-  grimm: "grimm", gear: "gear", character: "character" };
+  grimm: "grimm", minions: "grimm", gear: "gear", character: "character" };
 export const TAB_ORDER = Object.keys(TABS);
+
+// ── A Servant's own sheet (CS-115) ──────────────────────────────────────
+// Whether the sheet on screen IS a Servant — derived from the soul that points at it, never stored.
+// Read from the account's LIST rather than `state.current`, and the reason matters: the list is the
+// only response that joins the soul, while `state.current` is replaced by every autosave. Reading it
+// from there would flip a Servant back into a player character a second after each edit.
+export function isServant(c = state.current) {
+  return !!(state.list || []).find(x => x.id === c?.id)?.servantSoul;
+}
+
+// The four tabs a Servant does not get, and not because they are empty — because every one of them
+// is SOMEBODY ELSE'S DATA. They read the logged-in ACCOUNT, not the character (`ephemer.js` says it
+// in its first line: "A Cognition belongs to the ACCOUNT"), so on Catrin's sheet they would draw
+// Salomon's Grimm, Salomon's Cognitions and Salomon's own Servants as if they were hers. Dream is
+// the fourth: a PC's seventh ability, DM-set on the account's character, with no meaning for a soul.
+const SERVANT_HIDDEN_TABS = new Set(["dream", "arts", "grimm", "minions"]);
+export function tabOrder() {
+  return isServant() ? TAB_ORDER.filter(k => !SERVANT_HIDDEN_TABS.has(k)) : TAB_ORDER;
+}
 
 function renderCentre() {
   const ch = derived();
   const max = rules.maxHp(ch);
   const pct = Math.max(0, Math.min(100, Math.round((ch.hp / Math.max(1, max)) * 100)));
-  const band = ch.hp <= 0 ? "out" : pct <= 25 ? "crit" : pct <= 50 ? "low" : "ok";
+  // A Servant's sheet tracks its MAXIMUM and nothing below it (CS-115). Current hit points on the
+  // field are the Companion's — Juan's ruling, 2026-12-01, following Gate of Caelum's own line that
+  // a Servant "answers the call at zero on anything that accumulates or counts down". A damage
+  // button here would be a second HP total for the same creature, which is the exact thing the
+  // split exists to prevent. So no bar, no Damage/Heal, and no death saves: a Servant at 0 HP is
+  // not dying, it is back in Limbo.
+  const servant = isServant();
+  const band = servant ? "ok" : ch.hp <= 0 ? "out" : pct <= 25 ? "crit" : pct <= 50 ? "low" : "ok";
   // Temporary hit points get a bar of their own, measured against the same maximum so the two read
   // as one pool — a floor of 4% because 3 temp on a 94 maximum is a bar nobody can see, and the
   // point of a second bar is that you notice it. It can exceed the maximum; the bar simply fills.
@@ -322,7 +359,10 @@ function renderCentre() {
             <em>Lv ${c.level}${ch.ancestry ? ` · ${esc(ch.ancestry)}` : ""}${ch.classes?.length ? ` · ${esc(ch.classes.map(x => x.name).join(" / "))}` : ""}</em>
           </span>
           <div class="hp-top">
-            ${ch.hp > 0
+            ${servant
+              ? `<button class="hp-n" data-act="hp" title="Maximum hit points — the Companion tracks what is left on the field">
+                  ${icon("hp", "hp-ic")}<em>max</em> ${max}</button>`
+              : ch.hp > 0
               ? `<button class="hp-n" data-act="hp" title="Temporary hit points, a critical hit, and the maximum">
                   ${icon("hp", "hp-ic")}${ch.hp}<em>/${max}</em>${ch.tempHp ? `<u>+${ch.tempHp}</u>` : ""}
                 </button>`
@@ -330,6 +370,8 @@ function renderCentre() {
             <button class="hp-more" data-act="hp" title="Temporary hit points, a critical hit, and the maximum"
               aria-label="More hit point controls">${icon("more")}</button>
           </div>
+          ${servant ? `<p class="hint">Hit points <b>on the field</b> are the
+            <a href="../grimms/">Companion</a>'s — this sheet holds the maximum it summons at.</p>` : `
           <span class="hp-bars">
             <span class="hp-bar" title="${ch.hp} of ${max} hit points"><i style="width:${pct}%"></i></span>
             ${ch.tempHp ? `<span class="hp-bar temp" title="${ch.tempHp} temporary hit point${ch.tempHp === 1 ? "" : "s"} — spent before your own">
@@ -343,7 +385,7 @@ function renderCentre() {
             <button class="hp-go heal" data-act="hp-quick" data-id="heal" title="Heal that much">
               ${icon("heal")}<span>Heal</span></button>
           </div>
-          ${incomingChip(ch)}
+          ${incomingChip(ch)}`}
         </div>
         <button class="face-edit" data-act="portrait" title="Change portrait" aria-label="Change portrait">${icon("pickPlate")}</button>
       </div>
@@ -353,14 +395,14 @@ function renderCentre() {
           "Roll initiative — a Dexterity check, so a bonus to ability checks counts",
           ["initiative", rules.CHECK_ALL])}
         ${tile("edit-speed", "speed", "Speed", rules.speed(ch), `Speed in feet — base ${ch.speed}`, "speed")}
-        ${tile("verum", "saveDC", "Verum DC", rules.verumDC(ch),
+        ${servant ? "" : tile("verum", "saveDC", "Verum DC", rules.verumDC(ch),
           `8 + proficiency ${sign(rules.proficiencyBonus(ch.level))} + highest non-Dream modifier ${sign(rules.verumModifier(ch))} + Dream ${sign(rules.abilityModifier(ch, "dream"))}`,
           "saveDc")}
         ${tile("crit", "crit", "Crit", rules.critRangeSays(ch), critTitle(ch), "crit")}
         ${tile("hit-dice", "hitDice", "Hit dice", esc(hitDiceLeft(ch) || "—"),
           hd.used ? `${hd.left} of ${hd.total} left — your pool is ${hd.pool}`
             : "Spend a hit die on a short rest, or with a Quick Action")}
-        ${tile("death-saves", "deathDC", "Death DC", rules.deathSaveDC(ch.wounds, unhealed),
+        ${servant ? "" : tile("death-saves", "deathDC", "Death DC", rules.deathSaveDC(ch.wounds, unhealed),
           `Death save DC — 10 + ${ch.wounds} Wounds + ${unhealed} unhealed Injuries`)}
         ${tile("conc", "concentration", "Conc", rules.concentrationDC(0, ch.wounds, unhealed) + "+",
           "Concentration DC floor — rises with half the damage taken")}
@@ -370,7 +412,7 @@ function renderCentre() {
     ${conditionBar(ch)}
     ${defenceBar(ch)}
 
-    <div class="tabs">${Object.entries(TABS).map(([k, label]) =>
+    <div class="tabs">${tabOrder().map(k => [k, TABS[k]]).map(([k, label]) =>
       `<button class="tab ${state.view === k ? "on" : ""}" data-act="tab" data-id="${k}"
         title="${label}" aria-label="${label}">
         ${icon(TAB_ICON[k])}<span class="tab-n">${TAB_SHORT[k] || label}</span></button>`).join("")}
@@ -559,9 +601,9 @@ function sensesCard(ch) {
     <h3>${icon("senses")} Senses <span class="r">
       <button class="btn sm" data-act="sense-add" title="Darkvision, Blindsight, Truesight…">Add</button></span></h3>
     <div class="chips">${senses || `<span class="hint">Sight only.</span>`}
-      <button class="chip" data-act="cog-sense"
+      ${isServant() ? "" /* Derived from Dream, which a Servant does not have (CS-115) */ : `<button class="chip" data-act="cog-sense"
         title="Ephemer's own sense, derived rather than recorded: Dream 18 or better grants a second use.">
-        Cognitive Sense ×${rules.cognitiveSenseUses(ch)}</button></div>
+        Cognitive Sense ×${rules.cognitiveSenseUses(ch)}</button>`}</div>
     ${rules.defenceList(ch).length ? `<p class="hint">Your <b>defences</b> are in the bar above the
       tabs, where they stay whichever tab you are on. From Rank IV a seal arrives <b>Absolute</b>:
       resistance stops halving and starts subtracting ${rules.absoluteReduction(ch, "resistant")},
@@ -627,11 +669,16 @@ function conditionBar(ch) {
 }
 
 function panelHtml(ch) {
+  // A Servant has no Dream, Arts, Grimms or Minions tab. If the view was left on one of them —
+  // switching from Salomon's sheet to Catrin's keeps `state.view` — fall to Combat rather than
+  // drawing the commander's account data on the Servant's sheet for one frame.
+  if (isServant() && SERVANT_HIDDEN_TABS.has(state.view)) return combatPanel(ch);
   if (state.view === "combat") return combatPanel(ch);
   if (state.view === "spells") return spellPanel(ch);
   if (state.view === "dream") return dreamPanel(ch);
   if (state.view === "arts") return artsPanel(ch);
   if (state.view === "grimm") return grimmPanel(ch);
+  if (state.view === "minions") return minionPanel(ch);
   if (state.view === "gear") return gearPanel(ch);
   return characterPanel(ch);
 }
@@ -1094,6 +1141,175 @@ function paragonCard() {
           and your DM answers it in Admin.` : ""}</p>
     </section>`;
 }
+
+// ── Minions (CS-113) ────────────────────────────────────────────────────
+// "Create extra character sheets and assign them as minions for another, have a tab for Minion
+// Management for the main character" — the table's own words. Two halves, because two different
+// things at this table are somebody's minion:
+//
+//   MINION SHEETS   ordinary `characters` rows carrying `ownerCharacterId`. Full sheets, opened and
+//                   run like any other — the only difference is that they answer to somebody and
+//                   are kept off the party roster and out of everyone's Cast To Ally picker.
+//   SERVANTS        Gate of Caelum's souls, linked to a character by `characterId`.
+//
+// ⚠️ THE SERVANT HALF IS READ-ONLY HERE, AND THAT IS THE WHOLE DESIGN (Juan, 2026-11-30: "read +
+// link, not run"). The Companion owns summoning, the Elite, Limbo, the slot costs and every HP —
+// it implements that ruleset in full, and a second implementation on this tab would be exactly the
+// "two answers to one question" the Grimm card below already refuses to become. So this lists them,
+// says which character they answer to, and sends you there to act.
+const vaultSoulKey = name =>
+  "vault:" + String(name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+// Every soul on the account's roster for this Grimm, named, with whatever live state the Companion
+// last synced. A vault soul is named by matching its key back to the statblock the DM serves; one
+// the player wrote themselves carries its own name in `edits`.
+function soulRoster(g) {
+  const bag = state.grimmSouls?.grimms?.[g?.id] || {};
+  const byKey = new Map((g?.servants || []).map(s => [vaultSoulKey(s.name), s.name]));
+  return Object.entries(bag).map(([key, v]) => ({
+    key,
+    name: byKey.get(key) || v?.edits?.name || (key.startsWith("vault:") ? key.slice(6) : "A soul"),
+    vault: key.startsWith("vault:"),
+    characterId: v?.characterId ?? null,
+    // Its own sheet, when it has one (CS-115) — not the same thing as who it answers to.
+    sheetId: v?.sheetId ?? null,
+    s: v?.state || {}, e: v?.edits || {},
+  })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Where a soul stands, in the fewest words that are still true. `out` and `elite` are the
+// Companion's own flags; `prep` is whether it was called up today.
+function soulStands(r) {
+  if (r.s.out) return { tag: r.s.elite ? "Elite, on the field" : "on the field", on: true };
+  if (r.s.prep) return { tag: "prepared", on: false };
+  return { tag: "in Limbo", on: false };
+}
+
+function minionPanel(ch) {
+  const me = state.current;
+  const g = ephemer.myGrimm();
+  const mine = state.list || [];
+  // A Servant's own sheet (CS-115) is a minion too — but it is listed under Servants, beside the soul
+  // it IS, and not here as well: one creature, one row.
+  const minions = mine.filter(c => c.ownerCharacterId === me.id && !c.servantSoul);
+  // A sheet that could become one: mine, not me, not already somebody's, and not itself a commander.
+  const commanders = new Set(mine.map(c => c.ownerCharacterId).filter(Boolean));
+  const free = mine.filter(c => c.id !== me.id && c.ownerCharacterId == null && !commanders.has(c.id));
+  const iAmAMinion = me.ownerCharacterId != null;
+  const myCommander = iAmAMinion ? mine.find(c => c.id === me.ownerCharacterId) : null;
+
+  const roster = g ? soulRoster(g) : [];
+  const linked = roster.filter(r => r.characterId === me.id);
+  const unlinked = roster.filter(r => r.characterId == null);
+  const elsewhere = roster.filter(r => r.characterId != null && r.characterId !== me.id);
+
+  return `
+    ${iAmAMinion ? `<section class="card">
+      <h3>${icon("grimm")} A minion</h3>
+      <p class="hint"><b>${esc(me.name)}</b> answers to <b>${esc(myCommander?.name || "another character")}</b>.
+        It is kept off the party roster, and only <b>${esc(myCommander?.name || "its commander")}</b>'s
+        seals can reach it — that is all being a minion changes; the sheet is otherwise an ordinary one.</p>
+      <button class="btn sm" data-act="minion-free" data-id="${me.id}">Set it free</button>
+    </section>` : ""}
+
+    <section class="card">
+      <h3>${icon("character")} Minion sheets <span class="r">${
+        free.length && !iAmAMinion
+          ? `<button class="btn sm" data-act="minion-add">Assign one</button>`
+          : ""}</span></h3>
+      ${minions.length ? `<div class="mnl">${minions.map(c => `
+        <div class="mn">
+          <b>${esc(c.name)}</b>
+          <span>level ${c.level}${c.sheet?.classes?.length
+            ? ` · ${esc(c.sheet.classes.map(x => x.name).filter(Boolean).join(", "))}` : ""}</span>
+          <i>${c.sheet ? `${c.sheet.hp ?? "—"}/${rules.maxHp({ ...c.sheet, level: c.level })} HP` : ""}</i>
+          <button class="btn sm" data-act="pick-one" data-id="${c.id}">Open</button>
+          <button class="x" data-act="minion-free" data-id="${c.id}"
+            title="Stop it answering to ${esc(me.name)}" aria-label="Free this minion">×</button>
+        </div>`).join("")}</div>`
+      : `<p class="hint">${iAmAMinion
+          ? "A minion does not command minions of its own."
+          : free.length
+            ? `None yet. <b>Assign one</b> turns one of your other characters into a minion of
+               <b>${esc(me.name)}</b> — it keeps its own full sheet and simply answers to this one.`
+            : `None. Make another character first (the <b>＋</b> beside the character picker), and it
+               can then be assigned here as a minion of <b>${esc(me.name)}</b>.`}</p>`}
+      ${minions.length ? `<p class="hint">A minion keeps its own sheet, its own rolls and its own
+        everything — being one only means it answers to <b>${esc(me.name)}</b>, stays off the party
+        roster, and is offered as a seal's target to <b>${esc(me.name)}</b> alone.</p>` : ""}
+    </section>
+
+    ${g?.id === SERVANT_GRIMM ? `<section class="card">
+      <h3>${icon("grimm")} Servants <span class="r">${
+        // Every soul still without a sheet that this press would take: this character's own, and the
+        // unassigned ones it would assign here first (CS-119). A soul with an archived sheet is not
+        // counted — it has one, put away.
+        (() => { const n = roster.filter(r => !r.sheetId && (r.characterId === me.id || r.characterId == null)).length;
+          return n && !iAmAMinion ? `<button class="btn sm" data-act="soul-sheet-all"
+            title="Give every Servant here and every unassigned one its own sheet">Give ${n === 1 ? "it a sheet" : `all ${n} sheets`}</button>` : ""; })()}
+        <a class="btn sm" href="../grimms/">Open the Companion</a></span></h3>
+      ${roster.length ? `
+        ${linked.length ? `<div class="mnl">${linked.map(r => {
+          const st = soulStands(r);
+          return `<div class="mn soul${st.on ? " out" : ""}">
+            <b>${esc(r.name)}</b>
+            <span>${esc(st.tag)}${r.e.cr ? ` · CR ${esc(String(r.e.cr))}` : ""}</span>
+            <i>${r.s.hp != null ? `${r.s.hp} HP` : ""}</i>
+            ${r.sheetId && !mine.some(c => c.id === r.sheetId)
+              // Its sheet is archived (CS-117) — still its sheet, and the way back is here.
+              ? `<button class="btn sm" data-act="char-restore" data-id="${r.sheetId}"
+                  title="Its sheet is archived — bring it back">Restore sheet</button>`
+              : r.sheetId
+              ? `<button class="btn sm" data-act="pick-one" data-id="${r.sheetId}"
+                  title="Its own sheet — the soul, as a character">Open</button>`
+              : `<button class="btn sm" data-act="soul-sheet" data-id="${esc(r.key)}"
+                  title="Give it its own character sheet, seeded from its vault note">Give it a sheet</button>`}
+            ${r.sheetId ? "" : `<button class="x" data-act="soul-link" data-id="${esc(r.key)}" data-to=""
+              title="Stop it answering to ${esc(me.name)}" aria-label="Unlink">×</button>`}
+          </div>`;
+        }).join("")}</div>
+        ${linked.some(r => r.sheetId) ? `<p class="hint">A soul with its own sheet stays assigned — it
+          moves with its soul and never goes free, or it would land on the party roster as an eighth
+          player.</p>` : ""}` : `<p class="hint">None of your souls answer to <b>${esc(me.name)}</b> yet.</p>`}
+
+        ${unlinked.length ? `<div class="zone-h sm"><h4>Not yet assigned</h4></div>
+          <div class="mnl">${unlinked.map(r => `
+            <div class="mn soul dim">
+              <b>${esc(r.name)}</b>
+              <span>${esc(soulStands(r).tag)}</span>
+              <button class="btn sm" data-act="soul-link" data-id="${esc(r.key)}" data-to="${me.id}"
+                >Assign to ${esc(me.name)}</button>
+            </div>`).join("")}</div>
+          <p class="hint">Every soul recorded before this tab existed is here — the roster has always
+            belonged to the <b>account</b>, so nothing knew which character it answered to. Assigning
+            one changes nothing about it except the answer to that question.</p>` : ""}
+
+        ${elsewhere.length ? `<p class="hint">${elsewhere.length} more answer${
+          elsewhere.length === 1 ? "s" : ""} to another of your characters.</p>` : ""}
+
+        <p class="hint">⚠️ <b>Read-only here, on purpose.</b> Preparing, summoning, the Elite, hit
+          points and Limbo all live in the <a href="../grimms/">Companion</a>, which owns those rules
+          — this tab says which of them are yours and where they stand, so you can read it without
+          leaving your character.</p>`
+      : `<p class="hint">No souls on your roster yet. Record them in the
+          <a href="../grimms/">Companion</a> and they appear here to be assigned.</p>`}
+    </section>` : ""}
+
+    ${g?.id === TROOP_GRIMM ? `<section class="card">
+      <h3>${icon("grimm")} Troops</h3>
+      <p class="hint">White Rabbit's <b>Umbra Platoon</b> is not here yet, and the reason is worth
+        stating: unlike Servants, a troop has <b>never been saved to the server</b> — the platoon
+        lives in the Companion's own browser storage, so no other page can read it. Giving troops
+        this tab means syncing them first, the way Servants were synced in October.</p>
+    </section>` : ""}`;
+}
+
+// Which Grimm each card belongs to (Juan, 2026-12-01: "only show servants for Salomon, only show
+// troops for Grizzly"). Keyed on the GRIMM rather than the character's name, because a Grimm is
+// assigned to the account and Servants and Troops are that Grimm's own mechanics — Gate of Caelum
+// commands souls, White Rabbit fields the Umbra Platoon. Every other account sees Minion sheets only.
+const SERVANT_GRIMM = "gate-of-caelum";
+const TROOP_GRIMM = "white-rabbit";
 
 // The Grimm, as the sheet needs it and no further. ⭐ The live state — which slots are spent, which
 // stage it is in, what is loaded out — belongs to the Companion, which owns it and keeps it in that
@@ -1798,7 +2014,15 @@ function characterPanel(ch) {
           : `<p class="hint">No class yet. Take one from the compendium and everything it grants at
                level ${c.level} arrives with it.</p>`}
         <button class="btn sm" data-act="compendium" data-id="class">${classes.length ? "Add another class" : "Take a class"}</button>
-        ${assigned !== c.level ? `<p class="hint hot">${assigned > c.level
+        ${assigned !== c.level && isServant() && !classes.length
+          // A seeded Servant has its level and no class ON PURPOSE (CS-115): taking the class pulls
+          // in the whole SRD feature list, and two of the six are homebrew subclasses the SRD does
+          // not have. So the red nag a player character would get is the wrong message here.
+          ? `<p class="hint">A Servant arrives with its level and no class taken —
+              ${esc(c.sheet?.servant?.line || "its note says what it is")}. Taking the class here
+              brings in everything that class grants; leave it, and the sheet holds the numbers its
+              note gave it.</p>`
+        : assigned !== c.level ? `<p class="hint hot">${assigned > c.level
           ? `That is ${assigned - c.level} more than your DM granted.`
           : `${c.level - assigned} of your levels are not in a class yet.`} Only your DM can change
           the total — move levels between classes with the steppers.</p>` : ""}
@@ -1915,6 +2139,18 @@ function corruptionCard(ch) {
     </section>`;
 }
 
+// What a bundle is holding, for the one dense row that is its handle. It COUNTS rather than lists:
+// a name, three groups and a clock already fill that row, and "+3 damage · resistant to slashing ·
+// resistant to piercing · …" would wrap three lines deep. The full reading of every row is directly
+// underneath, in the lists the rows actually live in.
+function bundleHolds(b) {
+  const parts = [];
+  if (b.modifiers.length) parts.push(`${b.modifiers.length} bonus${b.modifiers.length === 1 ? "" : "es"}`);
+  if (b.defences.length) parts.push(`${b.defences.length} resist`);
+  if (b.advantage.length) parts.push(`${b.advantage.length} adv`);
+  return parts.join(" · ");
+}
+
 // ── right: the campaign's own tracks ────────────────────────────────────
 function renderRight() {
   const ch = derived();
@@ -1942,11 +2178,30 @@ function renderRight() {
   $("right").innerHTML = `
     <section class="card">
       <h3>${icon("round")} Round ${ch.round} <span class="r">
+        <button class="btn sm" data-act="bundle-open"
+          title="Several effects under one name — a Rage, a Grimm's gift. Applied and ended in one press">Bundle</button>
         <button class="btn sm" data-act="mod-add" title="A named change, with a reason">Add effect</button></span></h3>
       <div class="rounds">
         <button class="btn pri" data-act="next-round">Next round</button>
         <button class="btn sm" data-act="end-combat">End combat</button>
       </div>
+      ${(() => {
+        // What is standing right now as ONE thing (CS-112). Every row of it is also in the lists
+        // below — this block is not a second copy, it is the handle: the one × that takes back all
+        // six rows of a Rage, instead of six × in three places.
+        const live = rules.liveBundles(ch);
+        if (!live.length) return "";
+        return `<div class="zone-h sm"><h4>${icon("lasting")} Bundles</h4></div>
+          <div class="mods">${live.map(b => `
+            <div class="mod bundle">
+              <span class="mod-n">${esc(b.name)}</span>
+              <span class="mod-w" title="${esc(bundleHolds(b))}">${esc(bundleHolds(b))}</span>
+              ${b.rounds == null ? `<span class="mod-r">${icon("lasting")}</span>`
+                : `<span class="mod-r">${icon("timed")}${b.rounds}r</span>`}
+              <button class="x" data-act="bundle-end" data-id="${esc(b.group)}"
+                title="End all ${b.count} of them" aria-label="End the whole bundle">×</button></div>`).join("")}
+          </div>`;
+      })()}
       ${(() => {
         // Offered, not applied: a heal is a choice about WHEN and temporary hit points are a choice
         // about WHETHER, because they replace rather than stack. Nothing about this character is
@@ -1974,18 +2229,28 @@ function renderRight() {
         // Disadvantage is the same row with the sign flipped: it is what a CONDITION the DM applied
         // from the initiative board puts on you, and it is pointed at the same targets. One block,
         // because at the table you are asking one question — what is on my dice.
-        const adv = [...rules.grantedAdvantage(ch).map(a => ({ ...a, up: true })),
+        //
+        // The player's OWN advantage leads, because it is the one they put there (CS-112) — a Rage,
+        // a Grimm's gift. Before it existed this block could only ever show what somebody ELSE had
+        // done to you, which made half of a Rage unrecordable. It ends through `mod-del` like any
+        // other row of their own, not through `effect-end`, which answers to a server row.
+        const adv = [...rules.ownAdvantage(ch).map(a => ({ ...a, up: true, own: true })),
+                     ...rules.grantedAdvantage(ch).map(a => ({ ...a, up: true })),
                      ...rules.grantedDisadvantage(ch).map(a => ({ ...a, up: false }))];
         if (!adv.length) return "";
         return `<div class="zone-h sm"><h4>${icon("dice")} On your dice</h4></div>
           <div class="mods">${adv.map(a => `
-            <div class="mod granted${a.up ? "" : " bad"}">
+            <div class="mod${a.own ? "" : " granted"}${a.up ? "" : " bad"}">
               <span class="mod-n">${a.up ? "adv" : "dis"}</span>
-              <span class="mod-w" title="${esc(a.why)}">${esc(targetLabel(a.target))} — ${esc(a.why)}</span>
+              <span class="mod-w" title="${esc(a.why)}">${esc(targetLabel(a.target))}${
+                a.why ? ` — ${esc(a.why)}` : ""}</span>
               ${a.rounds == null ? `<span class="mod-r">${icon("lasting")}</span>`
                 : `<span class="mod-r">${icon("timed")}${a.rounds}r</span>`}
-              <button class="x" data-act="effect-end" data-id="${esc(a.grantedId)}"
-                aria-label="Drop this">×</button></div>`).join("")}
+              ${a.own
+                ? `<button class="x" data-act="mod-del" data-id="${esc(a.modifierId)}"
+                     aria-label="Remove">×</button>`
+                : `<button class="x" data-act="effect-end" data-id="${esc(a.grantedId)}"
+                     aria-label="Drop this">×</button>`}</div>`).join("")}
           </div>`;
       })()}
       ${state.out.length ? `<div class="zone-h sm"><h4>${icon("concentration")} What you have out</h4></div>
@@ -2023,13 +2288,13 @@ function renderRight() {
       <div class="rests">
         <button class="btn" data-act="rest" data-id="short">Short</button>
         <button class="btn" data-act="rest" data-id="long">Long</button>
-        <button class="btn" data-act="rest" data-id="haven" title="Two consecutive Safe Haven long rests clear every Wound">Safe Haven</button>
+        ${isServant() ? "" : `<button class="btn" data-act="rest" data-id="haven" title="Two consecutive Safe Haven long rests clear every Wound">Safe Haven</button>`}
       </div>
-      ${ch.safeHavenRests ? `<p class="hint">${ch.safeHavenRests} consecutive Safe Haven rest${ch.safeHavenRests > 1 ? "s" : ""}
+      ${ch.safeHavenRests && !isServant() ? `<p class="hint">${ch.safeHavenRests} consecutive Safe Haven rest${ch.safeHavenRests > 1 ? "s" : ""}
         — ${ch.safeHavenRests >= 2 ? "Wounds cleared" : "one more clears your Wounds"}.</p>` : ""}
     </section>
 
-    <section class="card">
+    ${isServant() ? servantRail(c) : `<section class="card">
       <h3>${icon("wounds")} Wounds &amp; Injuries</h3>
       <div class="trks">
         ${step("wounds", "wounds", "Wounds", ch.wounds, "", "Each Wound adds +1 to your death save and concentration DCs")}
@@ -2078,6 +2343,70 @@ function renderRight() {
       <button class="btn sm" data-act="emphasis" ${c.fate > 0 ? "" : "disabled"}>Roll with Emphasis</button>
       <p class="hint">Two d20, keep the face <b>farthest from 10</b>. Your DM grants these and
         nothing gives them back.</p>
+    </section>`}`;
+}
+
+// ── The rail a Servant gets instead (CS-115) ────────────────────────────
+// Wounds, both Exhaustion tracks, Honor & Morality, Corruption, Inspiration and Fate are a PLAYER
+// CHARACTER's campaign tracks, and a soul has none of them — Gate of Caelum says a Servant "answers
+// the call at zero on anything that accumulates or counts down" (Gate of Caelum.md:109). So they
+// are not shown empty; they are not shown. What a Servant DOES carry is whose it is and how far it
+// may grow, which is this card.
+function servantRail(c) {
+  const me = (state.list || []).find(x => x.id === c.id);
+  const commander = (state.list || []).find(x => x.id === me?.ownerCharacterId);
+  // What the seeding read off the soul's own note (statblock.js `servantSeed`). `classLevel` is the
+  // whole question: an Adventurer Soul has one and its CR follows from it; a Legendary Summon has
+  // none, so its CR is the one its note states (Juan, 2026-12-01: "Silence — numbers typed").
+  const sv = c.sheet?.servant || {};
+  const classed = sv.classLevel != null;
+  const cr = classed ? rules.adventurerCr(c.level) : (Number(sv.cr) || rules.adventurerCr(c.level));
+  const cap = commander ? rules.maxServantCr(commander.level) : null;
+  // The commander's own stepper (CS-116, Juan 2026-12-01: "Yes, up to the cap"). Only an Adventurer
+  // Soul with a commander gets one — a Legendary Summon's CR does not follow from its level, so its
+  // level stays the DM's. Up stops at the last level inside the cap; down never stops above 1, so a
+  // soul stranded over the cap can always be walked back under it. The server holds the same rules.
+  const top = commander && classed ? rules.servantLevelCap(commander.level) : 0;
+  const stepper = top ? `<div class="servant-level">
+        <button class="btn sm" data-act="servant-level" data-dir="down" ${c.level > 1 ? "" : "disabled"}
+          title="Lower to level ${c.level - 1}">−</button>
+        <span>Level <b>${c.level}</b></span>
+        <button class="btn sm" data-act="servant-level" data-dir="up" ${c.level < top ? "" : "disabled"}
+          title="${c.level < top ? `Raise to level ${c.level + 1} — CR ${rules.adventurerCr(c.level + 1)}`
+            : `Level ${top} is as high as ${esc(commander.name)}'s cap allows`}">+</button>
+      </div>
+      <p class="hint">Raise it when you spend the Soul Shards at a long rest. Only the level moves —
+        maximum HP, features and attacks are typed, so bring those up by hand.</p>` : "";
+  return `<section class="card servant">
+      <h3>${icon("grimm")} A Servant</h3>
+      ${sv.line ? `<p class="servant-line">${esc(sv.line)}</p>` : ""}
+      <p class="hint">${commander
+        ? `Answers to <b>${esc(commander.name)}</b>`
+        : "Answers to nobody yet"} through the Gate.</p>
+      <ul class="why">
+        <li><span>${classed ? "Class level" : "Level (no class)"}</span><b>${c.level}</b></li>
+        <li><span>${classed ? "CR, from level" : "CR, from its note"}</span><b>${cr ?? "—"}</b></li>
+        ${cap != null ? `<li><span>Max Servant CR</span><b>${cap}</b></li>` : ""}
+      </ul>
+      ${cap != null && cr != null ? `<p class="hint${cr > cap ? " hot" : ""}">${cr > cap
+          // ABOVE is its own state, not a louder "at": the Companion flags a soul past the cap with a
+          // red mark, and a commander who loses a level, or a soul recruited with Arise's boost, can
+          // put one there. Saying "at the cap" over a CR 15 soul with a cap of 3 — which is what this
+          // card said, the first time it was looked at — tells the player the wrong thing entirely.
+          ? `<b>${cr - cap} CR above the cap.</b> It cannot be upgraded, and a soul this far past
+              ${esc(commander.name)}'s Max Servant CR is one your DM should hear about.`
+          : cr === cap
+          ? `<b>At the cap.</b> It cannot be upgraded with Soul Shards until ${esc(commander.name)} levels.`
+          : `${cap - cr} CR of room below the cap — Soul Shards spent at a long rest can raise it.`}</p>` : ""}
+      ${stepper}
+      <p class="hint">${classed
+        ? "CR comes from its level on the <b>Adventurer's CR Table</b>; the cap is your commander's level + proficiency bonus, and you can raise it no further than that. Soul Shards are not counted here."
+        : "A soul with no class levels moves along its own tier ladder, so its CR is the one its note states, and its level is your DM's to change. The cap is your commander's level + proficiency bonus."}</p>
+      <p class="hint">Seeded from its note: scores, AC, maximum HP, speed and hit dice. Its saves,
+        skills, senses, traits and actions are in <b>Notes</b> — the note states them as prose, and
+        they are yours to move across.</p>
+      <p class="hint">Summoning, the Elite, Limbo and its hit points <b>on the field</b> are the
+        <a href="../grimms/">Companion</a>'s. This sheet is the soul; the Companion is the summoning.</p>
     </section>`;
 }
 

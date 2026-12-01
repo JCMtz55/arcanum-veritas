@@ -187,6 +187,26 @@ export function resolveBenefit(caster, b) {
 // "3d8" is never nothing, and a resistance has no number to be zero.
 export const benefitIsEmpty = r => (r.kind || "modifier") === "modifier" && r.amount === 0;
 
+// ── A bundle's authored lines, in words (CS-112) ────────────────────────
+// A bundle is a player's own several-effects-under-one-name — see the BUNDLES section in rules.js.
+// Its sentence lives HERE rather than in the engine for the same reason `benefitSays` does: naming a
+// modifier target is this module's job, and a second copy of that naming is a second copy to drift.
+//
+// The menu of kinds a bundle may hold is `rules.BUNDLE_EFFECT_KINDS`, and it is NOT `BENEFIT_KINDS`:
+// a bundle describes yourself, so it drops heal, tempHp and the extra action, and it ALLOWS
+// vulnerability, which a seal's benefit refuses. See `cleanBundleEffect`.
+export function bundleEffectSays(e) {
+  if (!e) return "";
+  if (e.kind === "advantage") return `advantage on ${targetLabel(e.target)}`;
+  if (e.kind === "defence")
+    return `${rules.STANDING_BY_ID[e.standing]?.name.toLowerCase() || e.standing} to ${
+      rules.DAMAGE_BY_ID[e.dtype]?.name.toLowerCase() || e.dtype}`;
+  const n = Math.trunc(Number(e.amount) || 0);
+  return e.from
+    ? `${rules.derivationLabel(e)} to ${targetLabel(e.target)}`
+    : `${n > 0 ? "+" : ""}${n} ${targetLabel(e.target)}`;
+}
+
 // One line saying what a benefit does, used by the cast dialog, the sheet and the party board so
 // the same grant reads the same way in all three.
 export function benefitSays(b) {

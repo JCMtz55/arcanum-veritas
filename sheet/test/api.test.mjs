@@ -1,4 +1,4 @@
-﻿// The character sheet's API, against a real server and a throwaway database.
+// The character sheet's API, against a real server and a throwaway database.
 //
 // This suite is here for one reason: every rule about who may change what is enforced on the server,
 // and a hidden button is not a permission. So it tries the escalations directly — a player writing
@@ -1329,4 +1329,300 @@ test("the export carries one row per draw, with its headers", async () => {
   const j = await api("dm", "GET", "/api/admin/metrics/export");
   assert.equal(j.draws, j.rows.length);
   assert.equal(j.summary.draws, j.rows.length);
+});
+
+// ── A commander levels their own Servant (CS-116) ───────────────────────
+// Juan, 2026-12-01: "Yes, up to the cap." A fresh account, so the character count and the roster
+// belong to this test alone. Catrin is a vault Adventurer Soul (Bard 11, CR 15); the cap of a
+// level-11 commander is CR 15, which is level 11 — so she starts AT the cap.
+async function servantSetup() {
+  const made = await api("dm", "POST", "/api/admin/users", { username: "caller", displayName: "Caller", password: PLAYER_PASSWORD });
+  assert.equal(made.status, 201, JSON.stringify(made));
+  await signIn("salomon", "caller", PLAYER_PASSWORD);
+  const sal = (await makeCharacter("salomon", "Salomon")).character;
+  await api("dm", "PUT", `/api/characters/${sal.id}/level`, { level: 11 });
+  await api("salomon", "PUT", "/api/grimms/souls/gate-of-caelum",
+    { souls: { "vault:catrin": {}, "sbchoir": { edits: { name: "Choirless Thing" } } } });
+  for (const k of ["vault:catrin", "sbchoir"])
+    await api("salomon", "PUT", "/api/grimms/souls/gate-of-caelum/link", { soulKey: k, characterId: sal.id });
+  const catrin = (await api("salomon", "POST", "/api/grimms/souls/gate-of-caelum/vault:catrin/sheet")).character;
+  const choir = (await api("salomon", "POST", "/api/grimms/souls/gate-of-caelum/sbchoir/sheet")).character;
+  return { sal, catrin, choir };
+}
+let SERVANTS;
+const servants = () => (SERVANTS ??= servantSetup());   // the promise, so a failure is not retried
+const levelOf = async id => (await api("salomon", "GET", "/api/characters"))
+  .characters.find(c => c.id === id).level;
+
+test("a commander may lower their Servant and raise it back, but not past the cap", async () => {
+  const { catrin } = await servants();
+  assert.equal(catrin.level, 11);
+  const over = await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 12 });
+  assert.equal(over.status, 400);
+  assert.match(over.error, /CR 17.*Max Servant CR of 15.*level 11/);
+  assert.equal(await levelOf(catrin.id), 11);
+
+  const down = await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 10 });
+  assert.equal(down.status, 200);
+  assert.equal(down.character.level, 10);
+  const up = await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 11 });
+  assert.equal(up.character.level, 11);
+});
+
+test("a commander's level-up does not issue tokens, Honor or Morality to the Servant", async () => {
+  const { catrin } = await servants();
+  await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 9 });
+  await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 11 });
+  const c = (await api("salomon", "GET", "/api/characters")).characters.find(x => x.id === catrin.id);
+  assert.deepEqual(c.unspent, { honor: 0, morality: 0 });
+  assert.equal((await api("salomon", "GET", `/api/characters/${catrin.id}/unlocks`)).unlocks
+    .filter(u => !u.consumed_at).length, 0);
+});
+
+test("a Servant stranded above the cap can only come down", async () => {
+  const { sal, catrin } = await servants();
+  await api("dm", "PUT", `/api/characters/${sal.id}/level`, { level: 5 });   // cap 8: level 6
+  try {
+    assert.equal((await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 11 })).status, 200);   // no-op
+    // A step down that is still above the cap is allowed — it is a step towards it.
+    assert.equal((await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 8 })).status, 200);
+    assert.equal((await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 9 })).status, 400);
+  } finally {
+    await api("dm", "PUT", `/api/characters/${sal.id}/level`, { level: 11 });
+    await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 11 });
+  }
+  assert.equal(await levelOf(catrin.id), 11);
+});
+
+test("the commander route refuses a classless soul, a non-Servant, and somebody else's", async () => {
+  const { sal, catrin, choir } = await servants();
+  const classless = await api("salomon", "PUT", `/api/characters/${choir.id}/servant-level`, { level: 2 });
+  assert.equal(classless.status, 400);
+  assert.match(classless.error, /no class level/);
+  // The commander's own sheet is a character, not a Servant: its level is still the DM's.
+  const self = await api("salomon", "PUT", `/api/characters/${sal.id}/servant-level`, { level: 12 });
+  assert.equal(self.status, 400);
+  assert.equal(await levelOf(sal.id), 11);
+  // Another player cannot reach it at all.
+  assert.equal((await api("tester", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 10 })).status, 404);
+  assert.equal((await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: 0 })).status, 400);
+  assert.equal((await api("salomon", "PUT", `/api/characters/${catrin.id}/servant-level`, { level: "10" })).status, 400);
+  assert.equal(await levelOf(catrin.id), 11);
+});
+
+// ── A commander's seal reaches its own Servants (CS-117) ────────────────
+// Juan, 2026-12-01: "Yes they should be able." Only the CASTER's own minions — not another player's,
+// and not ones answering to the same account's other character.
+test("a commander's seal reaches its own Servant, and nobody else's seal does", async () => {
+  const { sal, catrin } = await servants();
+  const bless = { label: "Bless", benefits: [{ target: "ac", amount: 2, rounds: 10 }] };
+
+  const mine = await api("salomon", "GET", "/api/party/roster");
+  const row = mine.roster.find(r => r.id === catrin.id);
+  assert.equal(row.ownerCharacterId, sal.id);
+  assert.equal(row.servant, true);
+  // Another player's roster never carries it.
+  assert.ok(!(await api("tester", "GET", "/api/party/roster")).roster.some(r => r.id === catrin.id));
+
+  const cast = await api("salomon", "POST", "/api/effects",
+    { ...bless, fromCharacterId: sal.id, targets: [catrin.id] });
+  assert.equal(cast.status, 200, JSON.stringify(cast));
+  const on = (await api("salomon", "GET", `/api/characters/${catrin.id}/effects`)).effects;
+  assert.ok(on.some(e => e.label === "Bless" && e.amount === 2));
+
+  // The same account's OTHER character is not its commander, so it cannot reach it.
+  const alt = (await makeCharacter("salomon", "Solomon")).character;
+  assert.equal((await api("salomon", "POST", "/api/effects",
+    { ...bless, fromCharacterId: alt.id, targets: [catrin.id] })).status, 400);
+  // Nor can another player, from their own character.
+  const t = (await api("tester", "GET", "/api/characters")).characters[0];   // tester is at 24 by now
+  assert.equal((await api("tester", "POST", "/api/effects",
+    { ...bless, fromCharacterId: t.id, targets: [catrin.id] })).status, 400);
+  // And the commander's own reach does not leak onto the party roster.
+  assert.ok(!(await api("dm", "GET", "/api/characters/party")).party.some(p => p.id === catrin.id));
+  await api("salomon", "POST", `/api/characters/${alt.id}/archive`, { archived: true });
+});
+
+// ── Archive and restore (CS-117) ────────────────────────────────────────
+test("archiving a commander takes its minions, and restoring brings them back", async () => {
+  const { sal, catrin, choir } = await servants();
+  const listed = async () => (await api("salomon", "GET", "/api/characters")).characters.map(c => c.id);
+
+  const out = await api("salomon", "POST", `/api/characters/${sal.id}/archive`, { archived: true });
+  assert.equal(out.count, 3);
+  const now = await listed();
+  for (const id of [sal.id, catrin.id, choir.id]) assert.ok(!now.includes(id));
+
+  const away = (await api("salomon", "GET", "/api/characters/archived")).characters;
+  assert.ok(away.find(c => c.id === catrin.id).servant);
+  assert.equal(away.find(c => c.id === catrin.id).ownerCharacterId, sal.id);
+
+  // A minion cannot come back on its own while its commander is away.
+  const alone = await api("salomon", "POST", `/api/characters/${catrin.id}/archive`, { archived: false });
+  assert.equal(alone.status, 400);
+  assert.match(alone.error, /Restore Salomon instead/);
+  // A Servant's soul keeps its sheet while it is put away — no second sheet can be made.
+  const again = await api("salomon", "POST", "/api/grimms/souls/gate-of-caelum/vault:catrin/sheet");
+  assert.equal(again.status, 409);
+  assert.match(again.error, /archived/);
+  // The Companion's copy of the numbers goes quiet, and the link stays.
+  const soul = (await api("salomon", "GET", "/api/grimms/souls")).grimms["gate-of-caelum"]["vault:catrin"];
+  assert.equal(soul.sheetId, catrin.id);
+  assert.equal(soul.sheet, null);
+
+  const back = await api("salomon", "POST", `/api/characters/${sal.id}/archive`, { archived: false });
+  assert.equal(back.count, 3);
+  const after = await listed();
+  for (const id of [sal.id, catrin.id, choir.id]) assert.ok(after.includes(id));
+  assert.ok((await api("salomon", "GET", "/api/grimms/souls")).grimms["gate-of-caelum"]["vault:catrin"].sheet);
+});
+
+test("a single minion archives and restores on its own, and a restore must fit under 24", async () => {
+  const { choir } = await servants();
+  assert.equal((await api("salomon", "POST", `/api/characters/${choir.id}/archive`, { archived: true })).count, 1);
+  assert.equal((await api("salomon", "POST", `/api/characters/${choir.id}/archive`, { archived: false })).count, 1);
+
+  // Fill the account to 24, then a restore of one more is refused, not squeezed in.
+  const n = (await api("salomon", "GET", "/api/characters")).characters.length;
+  const spare = (await makeCharacter("salomon", "Spare")).character;
+  await api("salomon", "POST", `/api/characters/${spare.id}/archive`, { archived: true });
+  const filler = [];
+  for (let i = n; i < 24; i++) filler.push((await makeCharacter("salomon", `Filler ${i}`)).character.id);
+  const over = await api("salomon", "POST", `/api/characters/${spare.id}/archive`, { archived: false });
+  assert.equal(over.status, 400);
+  assert.match(over.error, /limit is 24/);
+  for (const id of filler) await api("salomon", "POST", `/api/characters/${id}/archive`, { archived: true });
+});
+
+test("another player cannot see or restore your archived characters", async () => {
+  const { sal } = await servants();
+  const theirs = (await api("tester", "GET", "/api/characters/archived")).characters;
+  assert.ok(!theirs.some(c => c.id === sal.id));
+  assert.equal((await api("tester", "POST", `/api/characters/${sal.id}/archive`, { archived: true })).status, 404);
+});
+
+// ── Minions as sub-turns on the initiative board (CS-118) ───────────────
+// Juan, 2026-12-01: on-field Servants and every minion sheet · a Servant's HP is the Companion's,
+// shown and never written · they act on the commander's turn, so they ride on its card.
+test("the board carries a commander's on-field Servants and its minion sheets, and nothing in Limbo", async () => {
+  const { sal, catrin } = await servants();
+  const skel = (await makeCharacter("salomon", "Bone Page")).character;
+  await api("salomon", "PUT", `/api/characters/${skel.id}/owner`, { ownerCharacterId: sal.id });
+  const roster = (out) => api("salomon", "PUT", "/api/grimms/souls/gate-of-caelum", { souls: {
+    "vault:catrin": { state: out ? { out: true, elite: true, hp: 41 } : {} },
+    "sbchoir": { edits: { name: "Choirless Thing" }, state: {} } } });
+  try {
+    const card = async () => (await api("dm", "GET", "/api/characters/party")).party.find(p => p.id === sal.id);
+
+    // Catrin in Limbo: only the sheet that is always there.
+    await roster(false);
+    let m = (await card()).minions;
+    assert.deepEqual(m.map(x => x.name), ["Bone Page"]);
+    assert.equal(m[0].hpOwner, "sheet");
+    assert.ok(m[0].maxHp > 0);
+
+    // Summoned as the Elite: first in line, at the Companion's 41, with no maximum guessed at.
+    await roster(true);
+    m = (await card()).minions;
+    assert.deepEqual(m.map(x => x.name), ["Catrin", "Bone Page"]);
+    assert.equal(m[0].hp, 41);
+    assert.equal(m[0].maxHp, null);
+    assert.equal(m[0].elite, true);
+    assert.equal(m[0].hpOwner, "companion");
+    // Her sheet's 16, plus the +2 Bless Salomon's seal put on her in the CS-117 test above — the
+    // board reads a Servant's AC through the same granted effects a player's does.
+    assert.equal(m[0].ac, 18);
+
+    // The room's screen, built server-side, carries them under the commander and only there.
+    const state = { round: 1, inCombat: true, turnId: `pc${sal.id}`,
+      combatants: [{ id: `pc${sal.id}`, kind: "pc", charId: sal.id, init: 14 }] };
+    assert.equal((await api("dm", "PUT", "/api/initiative", { state })).status, 200);
+    const view = (await api("dm", "GET", "/api/initiative?view=1")).view;
+    const row = view.order.find(r => r.id === `pc${sal.id}`);
+    assert.deepEqual(row.minions.map(x => x.name), ["Catrin", "Bone Page"]);
+    assert.equal(row.minions[0].hp.hp, 41);
+    assert.equal(view.order.length, 1);        // not places in the order of their own
+
+    // Hidden commander, hidden minions — the room is never sent them.
+    await api("dm", "PUT", "/api/initiative", { state: { ...state,
+      combatants: [{ ...state.combatants[0], hidden: true }] } });
+    assert.equal((await api("dm", "GET", "/api/initiative?view=1")).view.order.length, 0);
+  } finally {
+    await roster(false);
+    await api("dm", "PUT", "/api/initiative", { state: { round: 0, inCombat: false, turnId: "", combatants: [] } });
+    await api("salomon", "POST", `/api/characters/${skel.id}/archive`, { archived: true });
+  }
+});
+
+// ── Every Servant gets a sheet in one press (CS-119) ────────────────────
+// Juan, 2026-12-01: "Can you convert all Servants into sheets?" A fresh account, so the roster and
+// the 24-character count are this test's alone.
+let BULK;
+const bulk = () => (BULK ??= (async () => {
+  await api("dm", "POST", "/api/admin/users", { username: "bulk", displayName: "Bulk", password: PLAYER_PASSWORD });
+  await signIn("bulk", "bulk", PLAYER_PASSWORD);
+  const sal = (await makeCharacter("bulk", "Salomon B")).character;
+  const sol = (await makeCharacter("bulk", "Solomon B")).character;
+  return { sal, sol };
+})());
+const SIX = ["vault:alaric-d-arquen", "vault:catrin", "vault:gurak", "vault:ishmar", "vault:silence", "vault:zenith"];
+
+test("one press gives every soul here and every unassigned one a sheet, and leaves the rest alone", async () => {
+  const { sal, sol } = await bulk();
+  const souls = Object.fromEntries(SIX.map(k => [k, {}]));
+  souls.sbwisp = { edits: { name: "Wisp" } };
+  await api("bulk", "PUT", "/api/grimms/souls/gate-of-caelum", { souls });
+  // Ishmar already answers to Salomon; Silence answers to Solomon and must be left to him.
+  await api("bulk", "PUT", "/api/grimms/souls/gate-of-caelum/link", { soulKey: "vault:ishmar", characterId: sal.id });
+  await api("bulk", "PUT", "/api/grimms/souls/gate-of-caelum/link", { soulKey: "vault:silence", characterId: sol.id });
+  // And Catrin already has one, so she is not made twice.
+  await api("bulk", "PUT", "/api/grimms/souls/gate-of-caelum/link", { soulKey: "vault:catrin", characterId: sal.id });
+  await api("bulk", "POST", "/api/grimms/souls/gate-of-caelum/vault:catrin/sheet");
+
+  const r = await api("bulk", "POST", "/api/grimms/souls/gate-of-caelum/sheets", { characterId: sal.id });
+  assert.equal(r.status, 201, JSON.stringify(r));
+  assert.deepEqual(r.made.map(m => m.name).sort(), ["Alaric D'Arquen", "Gurak", "Ishmar", "Wisp", "Zenith"]);
+  assert.deepEqual(r.skipped, []);
+
+  const bag = (await api("bulk", "GET", "/api/grimms/souls")).grimms["gate-of-caelum"];
+  for (const k of [...SIX.filter(k => k !== "vault:silence"), "sbwisp"]) {
+    assert.ok(bag[k].sheetId, `${k} has a sheet`);
+    assert.equal(bag[k].characterId, sal.id, `${k} answers to Salomon`);
+  }
+  assert.equal(bag["vault:silence"].sheetId, null);            // Solomon's, untouched
+  assert.equal(bag["vault:silence"].characterId, sol.id);
+
+  // Every new sheet is Salomon's minion, so none of them reached the party roster.
+  const list = (await api("bulk", "GET", "/api/characters")).characters;
+  for (const m of r.made) assert.equal(list.find(c => c.id === m.id).ownerCharacterId, sal.id);
+  assert.ok(!(await api("dm", "GET", "/api/characters/party")).party.some(p => r.made.some(m => m.id === p.id)));
+
+  // A second press has nothing left to do.
+  const again = await api("bulk", "POST", "/api/grimms/souls/gate-of-caelum/sheets", { characterId: sal.id });
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.made, []);
+});
+
+test("the bulk press refuses before making anything when the sheets would not fit under 24", async () => {
+  const { sal, sol } = await bulk();
+  // Silence is still waiting (Solomon's); Solomon pressing would make one. Fill the account to 24.
+  const n = (await api("bulk", "GET", "/api/characters")).characters.length;
+  const filler = [];
+  for (let i = n; i < 24; i++) filler.push((await makeCharacter("bulk", `Filler ${i}`)).character.id);
+  try {
+    const r = await api("bulk", "POST", "/api/grimms/souls/gate-of-caelum/sheets", { characterId: sol.id });
+    assert.equal(r.status, 400);
+    assert.match(r.error, /room for 0/);
+    assert.equal((await api("bulk", "GET", "/api/grimms/souls")).grimms["gate-of-caelum"]["vault:silence"].sheetId, null);
+  } finally {
+    for (const id of filler) await api("bulk", "POST", `/api/characters/${id}/archive`, { archived: true });
+  }
+});
+
+test("the bulk press is refused from a minion, from somebody else's character, and on a bad Grimm", async () => {
+  const { sal } = await bulk();
+  const minion = (await api("bulk", "GET", "/api/characters")).characters.find(c => c.ownerCharacterId === sal.id);
+  assert.equal((await api("bulk", "POST", "/api/grimms/souls/gate-of-caelum/sheets", { characterId: minion.id })).status, 400);
+  assert.equal((await api("tester", "POST", "/api/grimms/souls/gate-of-caelum/sheets", { characterId: sal.id })).status, 400);
+  assert.equal((await api("bulk", "POST", "/api/grimms/souls/NOT A GRIMM/sheets", { characterId: sal.id })).status, 400);
 });

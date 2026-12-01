@@ -73,8 +73,29 @@ const vaultKey = name => 'vault:' + String(name).toLowerCase().replace(/[^a-z0-9
 // What the player is allowed to change about a vault soul (Juan, 2026-10-09): its numbers, nothing
 // else. The vault keeps owning the prose, so your statblock fixes keep reaching them.
 const EDITABLE = ['level', 'cr', 'hp', 'ac', 'speed', ...ABILS];
+// A soul with its OWN character sheet (CS-115) takes its permanent numbers from that sheet — the
+// sheet is the soul now, and these are its properties ("a soul's upgrades, attuned items and Soul
+// Shard tier are properties of the soul", Gate of Caelum). They replace the player's edits rather
+// than sitting on top of them: two editors for one number is exactly what giving it a sheet removes.
+//
+// What does NOT come from the sheet is everything the summoning owns — current HP, prepared, on the
+// field, Elite, form, charges — which stays in `x.souls` and is this page's alone. `gateMaxHp` keeps
+// its formula untouched and simply reads a truer `b.hp`.
+//
+// `SOUL_SHEETS` (core.js) is filled from the server and is empty offline, so with no server this
+// falls straight back to the edits — the Companion behaves exactly as it did before sheets existed.
+const SHEET_NUMBERS = ['level', 'cr', 'hp', 'ac', ...ABILS];
+function fromSheet(base, sh) {
+  for (const k of SHEET_NUMBERS) if (sh[k] != null && sh[k] !== '') base[k] = sh[k];
+  // The sheet keeps speed as a number; every statblock this page shows says "30 ft.", so it is said
+  // the same way here rather than printing a bare 30 beside five souls that say feet.
+  if (sh.speed != null) base.speed = `${sh.speed} ft.`;
+  base.sheeted = true;
+  return base;
+}
 function sbAll(g = grimmById('gate-of-caelum'), x = sheet('gate-of-caelum').x) {
   const edits = x.edits || {};
+  const sheets = (typeof SOUL_SHEETS !== 'undefined' && g && SOUL_SHEETS[g.id]) || {};
   return [
     ...g.servants.map(s => {
       const id = vaultKey(s.name);
@@ -83,13 +104,14 @@ function sbAll(g = grimmById('gate-of-caelum'), x = sheet('gate-of-caelum').x) {
         forms: (s.divine || s.forbidden) ? { divine: withArt(s.divine), forbidden: withArt(s.forbidden) } : null,
         ...sbRead(s.text),
       };
-      // The player's upgrades sit on top of the scraped numbers — an empty string means "unchanged".
       const e = edits[id] || {};
-      for (const k of EDITABLE) if (e[k] !== undefined && e[k] !== '') base[k] = e[k];
+      if (sheets[id]) fromSheet(base, sheets[id]);
+      // The player's upgrades sit on top of the scraped numbers — an empty string means "unchanged".
+      else for (const k of EDITABLE) if (e[k] !== undefined && e[k] !== '') base[k] = e[k];
       if (e.note) base.note = e.note;
       return base;
     }),
-    ...(x.statblocks || []),
+    ...(x.statblocks || []).map(b => sheets[b.id] ? fromSheet({ ...b }, sheets[b.id]) : b),
   ];
 }
 const sbFind = id => sbAll().find(b => b.id === id);
@@ -658,6 +680,18 @@ function ariseDone() { const x = X(); x.ariseBoost = 0; x.ariseCr = ''; save(); 
 // receiving your corrections to the text. A blank field means "whatever the statblock says".
 function editVaultNumbers(id) {
   const b = sbFind(id); if (!b || !b.vault) return;
+  // A soul with its own sheet (CS-115) is edited THERE. Its numbers here come from that sheet, and a
+  // second editor writing `x.edits` would be overridden on the next load without a word — the player
+  // would raise Catrin's Charisma here and watch it quietly snap back. So this door sends them on.
+  if (b.sheeted) {
+    openDialog(`${b.name} — numbers`, `<div class="prose">
+      <p><b>${esc(b.name)}</b> has a character sheet of its own, and its numbers live there now —
+        AC <b>${esc(String(b.ac ?? '—'))}</b>, HP <b>${esc(String(b.hp ?? '—'))}</b>, level
+        <b>${esc(String(b.level ?? '—'))}</b>.</p>
+      <p>Change them on <a href="../sheet/">the Character Sheet</a>. What happens to it on the field —
+        hit points, the Elite, its form — is still kept here.</p></div>`);
+    return;
+  }
   const e = (X().edits || {})[id] || {};
   const scraped = sbRead((grimmById('gate-of-caelum').servants.find(s => vaultKey(s.name) === id) || {}).text || '');
   const f = (key, label, w, type = 'number') =>

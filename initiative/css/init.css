@@ -109,6 +109,24 @@
 
 /* The boss's second place in the order: the same creature, so the row is quieter — it carries the
    turn, and the state stays on the row that IS the monster. */
+/* A commander's minions (CS-118): sub-turns tucked under its row, acting on its turn. Indented and
+   quieter than a combatant, and lit with the commander rather than on a turn of their own. The
+   columns line up with the row above from the face onward, so HP and AC sit under HP and AC. */
+.ini-subs{display:flex;flex-direction:column;gap:3px;margin-top:-3px}
+/* The row's own nine columns, so every cell sits under its namesake; the arrow takes the initiative
+   column (a minion has no number of its own) and the DC, turn and tools columns stay empty. */
+.ini-sub{display:grid;gap:10px;align-items:center;
+  grid-template-columns:52px 40px minmax(110px,1.3fr) minmax(168px,1.5fr) 46px 46px minmax(104px,1fr) 88px 86px;
+  padding:4px 10px;background:#1F262D;border:1px solid var(--line);
+  border-left:3px solid transparent;border-radius:8px;opacity:.88}
+.ini-subs.on .ini-sub{border-left-color:rgba(176,136,66,.6);background:#272E39;opacity:1}
+.ini-subs.off .ini-sub{border-style:dashed;opacity:.62}
+.ini-sub.down{opacity:.5}
+.ini-sub .sub-of{color:var(--mute);font-family:var(--sans);font-size:13px;text-align:right}
+.ini-sub .ini-face.sm{width:30px;height:30px;cursor:default;justify-self:center}
+.ini-sub .ini-face.sm span{font-size:12px}
+.ini-sub .ini-stat{height:30px;cursor:default}
+.ini-sub .sub-own{margin-left:6px;font-style:normal;font-size:10px;color:var(--mute)}
 .ini-row.slot{opacity:.86;border-left-style:dotted}
 .ini-row.slot.on{opacity:1}
 .ini-turnof{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;
@@ -136,6 +154,10 @@
 .ini-con .boss{border-color:#8a6a2a;color:#E0B050;letter-spacing:.04em}
 .ini-con .nm{border-color:#5d4a7a;color:#B9A4DE}
 .ini-con .ctr{border-color:#3f5b63;color:#9CC4CE}
+/* A counter the ROOM can see. The eye is the whole signal and it is the same one the row's own
+   hide-from-the-room button uses, so one glance down the board says which gauges are public. */
+.ini-con .ctr.shown{border-color:#5f8f9c;color:#C2E4EE;background:rgba(63,91,99,.22)}
+.ini-con .ctr .ctr-eye{font-style:normal;margin-left:5px;font-size:9px;opacity:.8;color:inherit}
 /* A Reverian is made of record, not of dream — a colder, paler chip than the Nightmare purple. */
 .ini-con .rev{border-color:#4a5f7a;color:#A8C2DE;letter-spacing:.04em}
 /* Subtraction is the one chip that is a PROMPT rather than a tally: it appears when the thing has
@@ -439,6 +461,10 @@ body.add-open .ini-handle{opacity:0;pointer-events:none}
   font-family:var(--sans);font-size:13px}
 .ini-dlg .line:last-child{border-bottom:0}
 .ini-dlg .line b{flex:1;font-weight:500}
+/* "On the wall" is three words and wrapped inside its button, which made the counter it belongs to
+   a row taller than the one under it. The label earns its length — it says where the number goes —
+   so the button keeps it on one line instead. */
+.ini-dlg .line .ctr-show{white-space:nowrap}
 .ini-dlg .line span{font-size:11px;color:var(--mute)}
 /* How many of each this creature gets: four clusters of −, the icon with its number, +. The row
    has no label of its own — the line above it names them in words, and the icons are the ones on
@@ -648,6 +674,16 @@ body.rm-tiny .room-break{padding:2px 4px}
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .room-list .r-id span{font-family:var(--sans);font-size:12px;color:var(--mute)}
 .room-list .r-id .cons{display:block;margin-top:3px;font-family:var(--sans);font-size:12px;color:#E0B050}
+/* A player's minions (CS-118): a row each, indented under their commander. Same columns as every
+   row — so the density steps resize them with everybody else — but inset, a touch smaller, and lit
+   with their commander rather than on a turn of their own. The arrow sits where the number would. */
+.room-list li.sub{margin-left:clamp(28px,3vw,56px);opacity:.92}
+.room-list li.sub .r-init{color:var(--mute);font-weight:400}
+.room-list li.sub .r-face{transform:scale(.82)}
+.room-list li.sub .r-id b{font-size:.84em}
+.room-list li.sub.with{border-color:rgba(176,136,66,.45);opacity:1}
+.room-list li.sub .r-hp span{display:block;color:var(--mute)}
+.room-list li.sub .r-hp b span{display:inline}
 /* What is left of its turn, on the wall. Inside the name's cell rather than a column of its own —
    `fitRoom` redefines this row's grid four times over, and a fifth column would be four more
    places to keep in step. Sized off the row's own type so it tightens with everything else. */
@@ -664,6 +700,27 @@ body.rm-tiny .room-break{padding:2px 4px}
 /* Whoever is up is the one being read, so theirs carry the brass the rest of their row does. */
 .room-list li.on .r-econ i:not(.spent){color:var(--brass)}
 body.rm-tiny .room-list .r-econ{margin-top:2px;gap:5px}
+/* ── A gauge on the wall ─────────────────────────────────────────────────
+   The Break Gauge, a breath pool, charges on the thing holding the ceiling up. It lives in the
+   name's cell beside the conditions and the econ pips for the same reason they do: `fitRoom`
+   redefines this row's grid four times and a fifth column would be four more places to keep level.
+   Read as a LABEL AND A NUMBER, not as a chip — a bordered pill at this size reads as noise from
+   across a room, where a word in brass-adjacent teal and a figure beside it reads as a count. */
+.room-list .r-ctrs{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 14px;margin-top:4px}
+.room-list .r-ctrs i{display:inline-flex;align-items:baseline;gap:6px;font-style:normal;
+  font-family:var(--sans);line-height:1.1}
+.room-list .r-ctrs b{font-size:clamp(10px,.78vw,13px);font-weight:600;letter-spacing:.07em;
+  text-transform:uppercase;color:#9CC4CE}
+.room-list .r-ctrs span{font-size:clamp(13px,1.05vw,18px);font-weight:700;color:#C2E4EE;
+  font-variant-numeric:tabular-nums}
+/* Full. The one state the table must notice without being told twice, so it takes the brass the
+   lit row carries and the label stops whispering. */
+.room-list .r-ctrs i.full b{color:var(--brass)}
+.room-list .r-ctrs i.full span{color:#E8C27A}
+body.rm-denser .room-list .r-ctrs{margin-top:2px;gap:3px 10px}
+body.rm-tiny .room-list .r-ctrs{margin-top:1px;gap:2px 8px}
+body.rm-tiny .room-list .r-ctrs b{font-size:clamp(8px,.62vw,11px);letter-spacing:.05em}
+body.rm-tiny .room-list .r-ctrs span{font-size:clamp(11px,.85vw,15px)}
 .room-list .r-hp{text-align:right;font-family:var(--sans)}
 .room-list .r-hp b{display:block;font-size:15px;font-weight:500}
 /* AC and a save DC can both be revealed on one creature now, so they need to be told apart —

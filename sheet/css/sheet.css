@@ -58,6 +58,9 @@ code{font-family:var(--sans);font-size:11px;background:var(--panel);padding:1px 
 #app{height:calc(100dvh - var(--bar));overflow:hidden}
 .sheet{display:grid;grid-template-columns:234px minmax(0,1fr) 272px;gap:9px;
   height:100%;padding:9px;overflow:hidden}
+/* `display:grid` beats the `hidden` attribute, so a sheet once shown never went away again — which
+   nothing could do until archiving the last character emptied the screen under it (CS-117). */
+.sheet[hidden]{display:none}
 .zone{min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;
   display:flex;flex-direction:column;gap:9px;padding-right:2px}
 .zone-left,.zone-right{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px}
@@ -837,6 +840,61 @@ dialog.lbox::backdrop{background:rgba(4,5,8,.93)}
 .mod.offer .btn{flex:none;padding:2px 9px}
 /* A defence another player's seal is holding over you, marked the way a worn one is. */
 .dfn.granted{border-style:dashed}
+
+/* ── minions (CS-113) ─────────────────────────────────────────────────────
+   One row per thing that answers to you, whether it is a whole character sheet or a soul. They are
+   deliberately the SAME row: at the table "what have I got out" is one question, and two different
+   row shapes for the two halves would make it two. */
+.mnl{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+.mn{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:7px;padding:5px 9px;font-family:var(--sans);font-size:11px}
+.mn b{color:var(--bone);white-space:nowrap}
+.mn span{flex:1;min-width:0;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mn i{color:var(--brass);font-style:normal;white-space:nowrap}
+.mn .btn{flex:none;padding:2px 9px}
+.mn .x{border:0;background:none;flex:none}
+/* A soul that is standing on the field right now — the one state worth seeing from across a table. */
+.mn.soul.out{border-left:2px solid var(--brass)}
+.mn.soul.out b{color:var(--brass)}
+/* One that is on the roster but answers to nobody yet: present, but not yours in the way the others
+   are, so it reads quieter rather than louder. */
+.mn.dim{opacity:.72}
+/* A Servant's own line from its note — "Human (Skeleton) Bard 11 — College of Valor · CR 15" — set
+   as the card's subtitle, because it is what the soul IS and the first thing a player reads. */
+.card.servant .servant-line{font-family:var(--sans);font-size:11.5px;color:var(--brass);margin:2px 0 6px}
+/* The commander's level stepper (CS-116): − Level 11 + on one line. */
+.card.servant .servant-level{display:flex;align-items:center;gap:8px;margin:6px 0 2px}
+.card.servant .servant-level span{flex:1;text-align:center}
+/* And in the character picker, a minion says whose it is instead of its level. */
+.listrow.minion b{color:var(--bone2)}
+.listrow.minion span{font-style:italic}
+
+/* ── bundles: several effects under one name (CS-112) ─────────────────────
+   The handle row. A bundle has no amount of its own — it is the one × that takes back all six rows
+   of a Rage at once — so the name takes the space the number would have had, exactly as .mod.out
+   does. The left edge is BRASS rather than iris: this is a thing you put on yourself, and iris is
+   reserved for what another player did to you. */
+.mod.bundle{border-left:2px solid var(--brass)}
+.mod.bundle .mod-n{color:var(--brass);font-weight:600;flex:none}
+.mod.bundle .mod-w{color:var(--bone2)}
+/* The saved list: name, what it holds, its clock, Apply, and forget. */
+.bnd-saved{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+.bnd-s{display:flex;align-items:center;gap:7px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:7px;padding:4px 8px;font-family:var(--sans);font-size:10.5px}
+.bnd-s b{color:var(--bone);white-space:nowrap}
+.bnd-s span{flex:1;min-width:0;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bnd-s i{color:var(--brass);font-style:normal;white-space:nowrap}
+.bnd-s .btn{flex:none;padding:2px 9px}
+.bnd-s .x{border:0;background:none;flex:none}
+/* One authored line while it is being built. Like .fx it holds a different set of controls
+   depending on the kind — a resistance names a type and a standing, a bonus names a target and
+   either a number or a multiplier — so it wraps rather than being a grid of fixed columns that two
+   of the three shapes would always fit badly. */
+.bnd-rows{display:flex;flex-direction:column;gap:5px}
+.bnd-r{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.bnd-r .txt{flex:1 1 120px;min-width:0}
+.bnd-r input[type=number]{flex:none;width:72px}
+.bnd-r .x{border:0;background:none;margin-left:auto;flex:none}
 
 /* ── the popover's own way out ───────────────────────────────────────── */
 .pop-x{position:absolute;top:5px;right:6px;z-index:2;width:22px;height:22px;border-radius:6px;

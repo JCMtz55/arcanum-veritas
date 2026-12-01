@@ -302,6 +302,56 @@ const SCHEMA = [
   // actually granted would make the sheet unusable for all eight players. The contradiction is
   // Juan's to settle; the column records what he set either way.
   `CREATE INDEX IF NOT EXISTS characters_user ON characters (user_id) WHERE archived = false`,
+  // A sheet that belongs to another sheet — a minion (CS-113, the table's own word). The players
+  // asked to "create extra character sheets and assign them as minions for another", and nothing
+  // said one sheet could answer to another; an account could already hold several, but they were
+  // all equals.
+  //
+  // A NULLABLE COLUMN rather than a table, because a minion has exactly one owner and the question
+  // being asked of it is always "whose is this" — a join table would model a many-to-many nobody
+  // wants. ON DELETE SET NULL rather than CASCADE: deleting a commander must not delete the sheets
+  // that answered to it, which would turn one retirement into five.
+  //
+  // ⚠️ ONE LEVEL ONLY, enforced in the route rather than here: a minion may not itself own minions.
+  // Nothing in SQL stops a cycle, and a chain of commanders is not a thing anyone asked for.
+  `ALTER TABLE characters ADD COLUMN IF NOT EXISTS owner_character_id INTEGER
+     REFERENCES characters(id) ON DELETE SET NULL`,
+  `CREATE INDEX IF NOT EXISTS characters_owner ON characters (owner_character_id)
+     WHERE owner_character_id IS NOT NULL`,
+  // Which CHARACTER a Servant answers to (CS-113). A soul has always been keyed by ACCOUNT —
+  // (user_id, grimm_id, soul_key) — which was right while an account meant one character, and stops
+  // being right the moment somebody has two: "whose Gravebound Knight is that" had no answer.
+  //
+  // Nullable, and null is the honest default: every soul on the table today was recorded before any
+  // of this and belongs to whoever the account's character is. The sheet shows unlinked souls under
+  // the account rather than guessing, because guessing wrong is a minion on the wrong sheet.
+  //
+  // ⚠️ This column is NOT touched by `PUT /api/grimms/souls/:grimm`, which upserts `edits` and
+  // `state` only. The Companion rewrites that roster wholesale on every save and knows nothing
+  // about characters; if it wrote this column it would blank every link on the next sync.
+  `ALTER TABLE grimm_souls ADD COLUMN IF NOT EXISTS character_id INTEGER
+     REFERENCES characters(id) ON DELETE SET NULL`,
+  // The soul's OWN sheet (CS-115) — a second relation, and deliberately a second column.
+  //
+  // ⚠️ DO NOT FOLD THIS INTO `character_id` ABOVE. That one means "which character this soul
+  // ANSWERS TO" — the commander, Salomon. This one means "which sheet this soul IS" — Catrin's own.
+  // The plan that introduced this first reused `character_id` for both, and caught it before a line
+  // was written: one column with two meanings would have dropped every Servant off its commander's
+  // Minions tab the moment it was given a sheet, because the column would now point at itself.
+  //
+  // UNIQUE, because a sheet embodies exactly one soul — it is a Servant's sheet, singular, and a
+  // second soul claiming the same sheet would be two creatures sharing one set of hit points.
+  // ON DELETE SET NULL: retiring the sheet returns the soul to being a Companion statblock rather
+  // than deleting a soul the vault still owns.
+  //
+  // Like `character_id`, the Companion's roster PUT never writes it, so a sync cannot blank it. When
+  // the Companion RELEASES a soul its row is deleted and this goes with it — the sheet survives as
+  // an ordinary minion sheet, which is the honest outcome: the creature still exists, it simply no
+  // longer answers to the Gate.
+  `ALTER TABLE grimm_souls ADD COLUMN IF NOT EXISTS sheet_id INTEGER
+     REFERENCES characters(id) ON DELETE SET NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS grimm_souls_sheet ON grimm_souls (sheet_id)
+     WHERE sheet_id IS NOT NULL`,
   // Append-only history. This is what makes a Fate spend, a granted level or a Dream event
   // reconstructable afterwards (DM-007, FD-04): who did it, to what, when, and from what to what.
   // Nothing updates or deletes a row here.

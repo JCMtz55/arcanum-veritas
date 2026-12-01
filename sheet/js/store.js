@@ -117,7 +117,7 @@ function normalise(character) {
     sheet[k] = { ...blank[k], ...(character.sheet?.[k] || {}) };
   for (const k of ["modifiers", "actions", "grants", "injuries", "attacks", "features", "inventory",
                    "attuned", "conditions", "carried", "anatomy", "senses", "inspiration",
-                   "savesFromClass"])
+                   "savesFromClass", "bundles"])
     sheet[k] = Array.isArray(character.sheet?.[k]) ? character.sheet[k] : (blank[k] || []);
   // `defences` was a map keyed by damage type before a defence could run out, and the engine still
   // reads that shape — so an older sheet is left exactly as it is rather than emptied here. The
@@ -403,6 +403,84 @@ export async function endConcentration(group) {
   await loadEffects();
   emit();
 }
+
+// ── Minions (CS-113) ────────────────────────────────────────────────────
+// Both of these are RELATIONS, not sheet edits, so neither goes anywhere near the save queue: they
+// are their own rows on the server and they land immediately. That is also why the list is re-asked
+// rather than patched in place — the server is the one that decides whether a link was allowed, and
+// a sheet that drew the link it wanted rather than the one it got would lie about a refusal.
+export async function setOwnerCharacter(id, ownerCharacterId) {
+  await api("PUT", `../api/characters/${id}/owner`, { ownerCharacterId });
+  await refreshList();
+  emit();
+}
+
+// Which character a Servant answers to. The Companion goes on owning the soul's numbers and its
+// live state; this writes one column beside them and nothing else — see the route's own note.
+export async function linkSoul(grimmId, soulKey, characterId) {
+  await api("PUT", `../api/grimms/souls/${encodeURIComponent(grimmId)}/link`,
+    { soulKey, characterId });
+  // The list too, not only the souls: a soul with its own sheet carries that sheet to its new
+  // commander (CS-115), so whose minion the sheet is has just changed on the server as well.
+  [state.grimmSouls] = await Promise.all([api("GET", "../api/grimms/souls"), refreshList()]);
+  emit();
+}
+
+// Give a soul its own sheet (CS-115), seeded on the server from the soul's vault note. Re-reads both
+// the list — a new character exists — and the souls, because the soul now points at it.
+export async function giveSoulSheet(grimmId, soulKey) {
+  const { character } = await api("POST",
+    `../api/grimms/souls/${encodeURIComponent(grimmId)}/${encodeURIComponent(soulKey)}/sheet`);
+  [state.grimmSouls] = await Promise.all([api("GET", "../api/grimms/souls"), refreshList()]);
+  emit();
+  return character;
+}
+
+// Every Servant without a sheet gets one, in one press (CS-119). The server assigns the unassigned
+// ones to this character first, and answers with what it made and what it could not.
+export async function giveAllSoulSheets(grimmId, characterId) {
+  const out = await api("POST", `../api/grimms/souls/${encodeURIComponent(grimmId)}/sheets`, { characterId });
+  [state.grimmSouls] = await Promise.all([api("GET", "../api/grimms/souls"), refreshList()]);
+  emit();
+  return out;
+}
+
+// A commander raises or lowers their own Servant's level, within the cap (CS-116). Level is a COLUMN,
+// not part of the sheet JSON, so it is set on the open sheet directly and no save is involved — the
+// same way the DM's level change has always arrived. The route enforces the cap; this only reports it.
+export async function setServantLevel(id, level) {
+  const { character } = await api("PUT", `../api/characters/${id}/servant-level`, { level });
+  if (state.current?.id === id) state.current.level = character.level;
+  await refreshList();
+  emit();
+  return character;
+}
+
+// Archive and restore (CS-117). A commander's minions travel with it both ways — the server does
+// that, and says how many moved. If the sheet on screen went away (itself, or as somebody's minion)
+// the next one in the list is opened, and with none left the empty screen offers to make one.
+export async function archiveCharacter(id) {
+  await flushNow();
+  const out = await api("POST", `../api/characters/${id}/archive`, { archived: true });
+  await refreshList();
+  if (state.current && !state.list.some(c => c.id === state.current.id)) {
+    const next = state.list.find(c => c.ownerCharacterId == null) || state.list[0];
+    if (next) await select(next.id);
+    else { state.current = null; state.effects = []; state.out = []; }
+  }
+  emit();
+  return out;
+}
+export async function restoreCharacter(id) {
+  const out = await api("POST", `../api/characters/${id}/archive`, { archived: false });
+  await refreshList();
+  // A Servant's sheet coming back changes the Minions tab's rows (Restore sheet → Open).
+  if (state.grimmSouls) state.grimmSouls = await api("GET", "../api/grimms/souls").catch(() => state.grimmSouls);
+  if (!state.current) await select(id);
+  emit();
+  return out;
+}
+export const archivedCharacters = async () => (await api("GET", "../api/characters/archived")).characters;
 
 export async function events(limit = 40) {
   const { events } = await api("GET", `../api/characters/${state.current.id}/events`);

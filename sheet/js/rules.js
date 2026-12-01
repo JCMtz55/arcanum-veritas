@@ -30,6 +30,36 @@ export const DREAM_START = 10;
 export const abilityMod = score => Math.floor((num(score) - 10) / 2);
 export const proficiencyBonus = level => 2 + Math.floor((Math.max(1, num(level)) - 1) / 4);
 
+// ── A Servant's Challenge Rating (CS-115) ───────────────────────────────
+// Five of Gate of Caelum's six Servants are ADVENTURER SOULS — ordinary 5e characters, "built by the
+// book" with a standard array and vanilla class progression — and their CR is not a stat of its own.
+// It is read off their LEVEL through the vault's `Adventurer's CR Table` (Grimm Appendix), which is
+// this list, transcribed and not invented: level 11 is CR 15, exactly what every Servant note says.
+//
+// The table's own note warns that CR also moves with "magical items, their legendary status and even
+// if they have a Grimm". None of that is modelled — this is the level-only reading, SHOWN and never
+// enforced (Juan, 2026-12-01: "show, don't enforce").
+export const ADVENTURER_CR = [null, 1, 3, 4, 6, 7, 8, 10, 11, 13, 14, 15, 17, 18, 20, 21, 22, 23, 25, 27, 28];
+export const adventurerCr = level => {
+  const n = Math.trunc(num(level));
+  return n >= 1 && n <= 20 ? ADVENTURER_CR[n] : null;
+};
+// The highest CR a commander may hold a soul at: their level plus their proficiency bonus — "Max
+// Servant CR: level + PB = 15" at Salomon's level 11 (Servant Roster). The roster's "+1 per Grimm
+// Slot spent on Arise, up to +3" is a single casting's boost, not a standing number, so it is not here.
+export const maxServantCr = commanderLevel =>
+  Math.max(1, Math.trunc(num(commanderLevel))) + proficiencyBonus(commanderLevel);
+// The highest LEVEL an Adventurer Soul may be raised to by its commander: the last level whose CR is
+// still within the cap. Salomon at 11 has a cap of 15, which is level 11 (CR 15) — level 12 is CR 17.
+// This is the one place the cap is ENFORCED (Juan, 2026-12-01: a commander may level their own
+// Servants "up to the cap"). It binds the commander only; the DM's own level route stays uncapped.
+export const servantLevelCap = commanderLevel => {
+  const cap = maxServantCr(commanderLevel);
+  let top = 0;
+  for (let l = 1; l <= 20; l++) if (ADVENTURER_CR[l] <= cap) top = l;
+  return top;
+};
+
 // ── Skills ──────────────────────────────────────────────────────────────
 // The 18 standard 5e skills, the four Dream skills (HB-002) and Harvesting (HB-003).
 //
@@ -124,8 +154,12 @@ export const DERIVE_TIMES = [
 // +2 from a worn belt counts; a second derived effect does not pile on).
 // A granted effect counts here: its amount was frozen flat at the cast, so it is as plain as a worn
 // belt's +2 and a derivation that ignored it would read the wrong Charisma.
+// Advantage is excluded by `ownEffectsOfKind` rather than by filtering `amount`, for the same reason
+// `activeModifiers` excludes it: an advantage row carries a real MOD_TARGET_ID and no amount, so a
+// derivation reading it would ask `num(undefined)` and silently count a 0 against the score. See
+// the own-effect kinds note beside `activeModifiers`.
 function plainModifiers(ch) {
-  return [...(ch?.modifiers || []), ...itemEffects(ch), ...grantedEffects(ch)]
+  return [...ownEffectsOfKind(ch, "modifier"), ...itemEffects(ch), ...grantedEffects(ch)]
     .filter(m => m && m.active !== false && !m.from);
 }
 export function deriveValue(ch, from) {
@@ -1591,8 +1625,24 @@ export function grantedEffects(ch) {
   }));
 }
 
+// ── What a player may put on their OWN sheet ────────────────────────────
+// `ch.modifiers` began as one shape — a number pointed at a target — and for a long time that was
+// the whole player-side vocabulary. A resistance went in `ch.defences`, and ADVANTAGE could not be
+// written at all: `grantedAdvantage` reads `ch.granted`, so advantage reached a sheet only from
+// OUTSIDE it. A player could be handed advantage by somebody's seal and still not record their own
+// Rage, three of whose lines are advantage and resistance (CS-112).
+//
+// So an own row now says what KIND it is, exactly as a grant does, and `kind` DEFAULTS TO
+// "modifier" — every sheet ever saved keeps meaning what it meant, with no migration. The two
+// readings are deliberately the same shape: this is `grantsOfKind` with a different array behind it,
+// because a thing that is true of you and a thing somebody is holding over you differ in where they
+// came from and in nothing else.
+export const OWN_EFFECT_KINDS = ["modifier", "advantage"];
+export const ownEffectsOfKind = (ch, kind) =>
+  (ch?.modifiers || []).filter(m => m && (m.kind || "modifier") === kind);
+
 export const activeModifiers = ch =>
-  [...(ch?.modifiers || []), ...itemEffects(ch), ...grantedEffects(ch)]
+  [...ownEffectsOfKind(ch, "modifier"), ...itemEffects(ch), ...grantedEffects(ch)]
     .map(m => (m && m.from ? { ...m, amount: modifierAmount(ch, m) } : m));
 export const isItemModifier = m => typeof m?.id === "string" && m.id.startsWith("itm:");
 export const isGrantedModifier = m => typeof m?.id === "string" && m.id.startsWith("gr:");
@@ -1648,9 +1698,30 @@ export function grantedAdvantage(ch) {
       rounds: g.rounds ?? null, active: true, source: "granted", grantedId: g.id,
     }));
 }
+// The player's OWN advantage — a Rage, a Grimm's gift, a potion, anything they wrote themselves
+// (CS-112). Until this existed the only advantage a sheet could hold arrived from somebody else's
+// seal or the DM's board, so "advantage on Strength checks and saves" — half of what a Rage IS —
+// had to be remembered out loud.
+//
+// It lives in `ch.modifiers` under `kind: "advantage"` rather than in an array of its own, and that
+// is the whole design: `tickTimed` already counts that array down on a confirmed round, so a
+// ten-round advantage expires on its own with nothing new written to do it. Shaped exactly like
+// `grantedAdvantage`'s rows so `advantageOn` can concatenate the two without caring which is which.
+export function ownAdvantage(ch) {
+  const ok = new Set(MOD_TARGET_IDS);
+  return ownEffectsOfKind(ch, "advantage")
+    .filter(m => m.active !== false && ok.has(m.target))
+    .map(m => ({
+      id: `ownadv:${m.id}`, target: m.target, why: m.reason || "",
+      rounds: m.rounds ?? null, active: true, source: "own",
+      modifierId: m.id, group: m.group || "",
+    }));
+}
+// Own first, then granted — the order the sheet lists them in, and the order a player reads their
+// own sheet in. Advantage does not stack, so which one arrives first changes nothing but the words.
 export function advantageOn(ch, ...scopes) {
   const want = new Set(scopes.flat().filter(Boolean));
-  return grantedAdvantage(ch).filter(a => want.has(a.target));
+  return [...ownAdvantage(ch), ...grantedAdvantage(ch)].filter(a => want.has(a.target));
 }
 
 // ── And the other way ───────────────────────────────────────────────────
@@ -2030,6 +2101,169 @@ export function defenceTypes(ch) {
   const seen = [];
   for (const r of defenceList(ch)) if (!seen.includes(r.type)) seen.push(r.type);
   return seen.map(id => ({ ...DAMAGE_BY_ID[id], ...defence(ch, id) }));
+}
+
+// ═══════════════════════════════════════════════════════════
+//  BUNDLES — several effects under one name (CS-112)
+// ═══════════════════════════════════════════════════════════
+// A Rage is not one effect. It is a damage bonus, three resistances and advantage on two scopes —
+// six rows, in TWO different stores, behind two different dialogs, and until CS-112 one of the six
+// could not be written at all. Hysteria of Demised is the same shape. The table's words were
+// "no tener que agregarlos manualmente todos 1 x 1".
+//
+// A bundle is therefore NOT a new kind of effect, and nothing here is a new place to keep state.
+// It is a NAME and a `group` id stamped across ordinary rows in the arrays that already hold them,
+// so every one of them keeps being read, totalled, shown in a breakdown and counted down by the
+// machinery that already does all four. What the bundle adds is only the two ends: they arrive
+// together, and they leave together.
+//
+//   authored  {kind:"modifier", target, amount|from+times} · {kind:"advantage", target}
+//             · {kind:"defence", dtype, standing}
+//   applied   ch.modifiers rows (modifier + advantage) · ch.defences rows (defence)
+//             all carrying the same `group` and `groupName`
+//
+// WHY THE THREE KINDS ARE THESE THREE. They are what a player can state about themselves and the
+// sheet can then read without being asked again. Healing and temporary hit points are deliberately
+// absent, exactly as they are absent from a grant's ongoing kinds (`pendingGrants`): both are
+// one-time changes to `hp`, so "apply the bundle again" would heal you twice and nothing would be
+// left to end. An extra Action is absent for a duller reason — `ch.grants` would make it a third
+// store for the group id to reach, and nothing at the table has asked for one.
+export const BUNDLE_EFFECT_KINDS = [
+  { id: "modifier", name: "a bonus to something" },
+  { id: "advantage", name: "advantage on something" },
+  { id: "defence", name: "a resistance" },
+];
+export const BUNDLE_EFFECT_KIND_BY_ID =
+  Object.fromEntries(BUNDLE_EFFECT_KINDS.map(k => [k.id, k]));
+
+// Rage is six rows, so six is not enough; a bundle past a dozen is somebody keeping their whole
+// sheet in one, which the effects list is already for.
+export const BUNDLE_EFFECTS_MAX = 12;
+export const BUNDLES_MAX = 24;
+// The same ladder `modifierDialog` offers, and the same one a seal's benefit uses, so a duration
+// means one thing on this sheet however it arrived. `null` is "until I take it off".
+export const BUNDLE_ROUNDS = [1, 2, 3, 10, 100];
+
+// One authored line, cleaned. Returns null for anything the sheet could not apply — a hand-edited
+// save must not be able to put a row into the arrays that nothing knows how to read, which is the
+// same bargain `cleanBenefit` makes on the other side of the wall.
+export function cleanBundleEffect(e) {
+  if (!e || typeof e !== "object") return null;
+  const kind = BUNDLE_EFFECT_KIND_BY_ID[e.kind] ? String(e.kind) : "modifier";
+
+  if (kind === "defence") {
+    const dtype = String(e.dtype || "").toLowerCase();
+    const standing = String(e.standing || "");
+    if (!DAMAGE_BY_ID[dtype] || !STANDING_BY_ID[standing]) return null;
+    // ⚠️ VULNERABILITY IS ALLOWED HERE AND REFUSED IN `cleanBenefit`, and the difference is not an
+    // oversight. A seal handing an ally a vulnerability is nobody's idea of a benefit; a player
+    // writing one about THEMSELVES is a drawback they are choosing to track — Hysteria's halved
+    // maximum is that shape, and a bundle that could only say nice things could not say it.
+    return { kind, dtype, standing };
+  }
+
+  const target = String(e.target || "");
+  if (!MOD_TARGET_IDS.includes(target)) return null;
+  if (kind === "advantage") return { kind, target };
+
+  const from = DERIVE_FROM.some(d => d.id === e.from) ? String(e.from) : "";
+  const amount = Math.trunc(num(e.amount));
+  if (!from && (amount === 0 || amount < -30 || amount > 30)) return null;
+  return { kind: "modifier", target, amount: from ? 0 : amount,
+           ...(from ? { from, times: num(e.times) || 1 } : {}) };
+}
+
+// One saved preset: a name, how long it lasts, and the lines. Cleaned on the way in AND on the way
+// out, because the sheet JSON is a thing a player can edit by hand and this is read straight into
+// two live arrays.
+export function cleanBundle(b) {
+  if (!b || typeof b !== "object") return null;
+  const name = String(b.name || "").trim().slice(0, 40);
+  if (!name) return null;
+  const effects = (Array.isArray(b.effects) ? b.effects : [])
+    .map(cleanBundleEffect).filter(Boolean).slice(0, BUNDLE_EFFECTS_MAX);
+  if (!effects.length) return null;
+  const rounds = BUNDLE_ROUNDS.includes(num(b.rounds)) ? num(b.rounds) : null;
+  return { id: String(b.id || "").slice(0, 40) || `b:${name.toLowerCase()}`, name, rounds, effects };
+}
+export const cleanBundles = list =>
+  (Array.isArray(list) ? list : []).map(cleanBundle).filter(Boolean).slice(0, BUNDLES_MAX);
+
+// What one authored line does IN WORDS lives in `targets.js` as `bundleEffectSays`, beside
+// `targetLabel` and `benefitSays`. It is not here because naming a modifier target is the one thing
+// this engine deliberately does not do twice: `targets.js` owns that vocabulary so the menu a target
+// is chosen from and the sentence describing it cannot drift apart.
+
+// The rows one bundle becomes, for the two arrays that will hold them. `mkId` is passed in rather
+// than called here so this stays pure and a test can pin the ids; `group` likewise, because the
+// caller is the one that knows whether this is a fresh application or a replacement.
+//
+// `rounds` comes from the BUNDLE, not from the line: every row of one application shares a clock,
+// which is what makes "it ended" a single fact rather than six that drift apart.
+export function bundleRows(ch, bundle, group, mkId) {
+  const b = cleanBundle(bundle);
+  const out = { modifiers: [], defences: [] };
+  if (!b) return out;
+  const shared = { reason: b.name, rounds: b.rounds ?? null, active: true,
+                   group: String(group), groupName: b.name };
+  for (const e of b.effects) {
+    if (e.kind === "defence") {
+      out.defences.push({ id: mkId(), type: e.dtype, standing: e.standing,
+                          why: b.name, rounds: b.rounds ?? null, active: true,
+                          group: String(group), groupName: b.name });
+      continue;
+    }
+    if (e.kind === "advantage") {
+      out.modifiers.push({ id: mkId(), kind: "advantage", target: e.target, ...shared });
+      continue;
+    }
+    out.modifiers.push({ id: mkId(), kind: "modifier", target: e.target,
+                         amount: e.amount, ...(e.from ? { from: e.from, times: e.times } : {}),
+                         ...shared });
+  }
+  return out;
+}
+
+// What is live on this character right now, gathered by group. Read from the arrays themselves and
+// never from a list kept beside them: a bundle whose rows have expired or been ended one at a time
+// is not a bundle any more, and a second list would still be claiming it was.
+//
+// An ITEM's defence and a GRANTED one are excluded by `ownDefenceRecords`, which is also the only
+// safe thing to write back — see the note on it.
+export function liveBundles(ch) {
+  const byGroup = new Map();
+  const slot = row => {
+    const g = String(row.group || "");
+    if (!g) return null;
+    if (!byGroup.has(g))
+      byGroup.set(g, { group: g, name: row.groupName || row.reason || row.why || "",
+                       rounds: row.rounds ?? null, modifiers: [], advantage: [], defences: [] });
+    return byGroup.get(g);
+  };
+  for (const m of ownEffectsOfKind(ch, "modifier"))
+    if (m.active !== false) slot(m)?.modifiers.push(m);
+  for (const m of ownEffectsOfKind(ch, "advantage"))
+    if (m.active !== false) slot(m)?.advantage.push(m);
+  for (const r of ownDefenceRecords(ch))
+    if (r.active !== false) slot(r)?.defences.push(r);
+  return [...byGroup.values()].map(b => ({
+    ...b, count: b.modifiers.length + b.advantage.length + b.defences.length,
+  }));
+}
+
+// Everything one application handed out, taken back at once. The two arrays are treated DIFFERENTLY
+// and that is this sheet's own rule, not an inconsistency: a modifier is blanked in place, because
+// `active: false` is how this sheet keeps history and a breakdown can still say what a number was;
+// a defence is removed outright, because "what you were resistant to on Tuesday" is not a fact
+// anybody reads, while a stale resistance is one somebody acts on. Both match what ending a single
+// effect already does.
+export function endBundle(ch, group) {
+  const g = String(group || "");
+  return {
+    modifiers: (ch?.modifiers || []).map(m =>
+      (m && String(m.group || "") === g) ? { ...m, active: false } : m),
+    defences: ownDefenceRecords(ch).filter(r => String(r.group || "") !== g),
+  };
 }
 
 // What this hit actually does to this character, and why. Pure arithmetic, so it is applied rather
@@ -2817,6 +3051,10 @@ export function blankCharacter() {
     equipment: {}, carried: [], anatomy: [],
     coins: { pp: 0, gp: 0, ep: 0, sp: 0, cp: 0 },
     modifiers: [], actions: [], grants: [], used: {}, conditions: [], round: 1, inCombat: false,
+    // Saved bundles — the player's own several-effects-under-one-name, authored once and applied
+    // with one press (CS-112). The PRESET lives here; what it is doing right now lives in
+    // `modifiers` and `defences` like any other effect. See the BUNDLES section.
+    bundles: [],
     attacks: [], features: [], inventory: [], notes: "",
     spells: { slots: {}, book: [], cantripsKnown: 0, slotsReset: "l" },
     portrait: "", accent: "",

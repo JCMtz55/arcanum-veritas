@@ -190,6 +190,8 @@ function resolve() {
       exhaustion: p.exhaustion, dreamExhaustion: p.dreamExhaustion,
       dreamExhaustionName: p.dreamExhaustionName,
       round: p.round, art: p.art || {},
+      // Their minions — sub-turns under this row, never places in the order (CS-118).
+      minions: p.minions || [],
     };
   });
   return turnSlots(rows).sort((a, b) =>
@@ -398,8 +400,52 @@ function drawOrder() {
           title="Take ${escQ(r.name)} off the board">✕</button>
       </div>
       ${r.note ? `<div class="ini-note">${esc(r.note)}</div>` : ""}
-    </div>`;
+    </div>${minionRows(r)}`;
   }).join(""));
+}
+
+// ── A commander's minions, as sub-turns (CS-118) ───────────
+// They act on their commander's turn, straight after them (Juan, 2026-12-01), so they are drawn
+// UNDER that row and light up with it — never a place of their own in the order, so Next never
+// lands on one and nothing about turns, rounds or the room's queue had to change.
+//   · A minion SHEET is hurt here, through its own vitals, like a player.
+//   · A SERVANT's hit points on the field are the Grimm Companion's: shown, never written. The
+//     server sends no maximum for one, because the Elite and the missing-party bonus that move it
+//     live only in the Companion — a bar drawn against a guess would be a wrong bar.
+function minionRows(r) {
+  if (r.kind !== "pc" || r.gone || r.slot || !(r.minions || []).length) return "";
+  const on = r.id === S.turnId && S.inCombat;
+  return `<div class="ini-subs ${on ? "on" : ""} ${r.hidden ? "off" : ""}">${r.minions.map(m => {
+    const sheet = m.hpOwner === "sheet";
+    const pct = sheet && m.maxHp ? Math.max(0, Math.min(100, Math.round((m.hp / m.maxHp) * 100))) : 0;
+    const tag = m.kind === "servant"
+      ? [m.elite ? "Elite" : "", "Servant", m.form ? `${m.form} form` : ""].filter(Boolean).join(" · ")
+      : "minion";
+    return `<div class="ini-sub ${m.hp === 0 ? "down" : ""}" data-key="${escQ(m.key)}">
+      <span class="sub-of" aria-hidden="true">↳</span>
+      <div class="ini-face sm">${m.portrait ? `<img src="${escQ(imgSrc(m.portrait))}" alt="">`
+        : `<span>${m.kind === "servant" ? "◈" : "◉"}</span>`}</div>
+      <div class="ini-id"><b>${esc(m.name)}</b><span>${esc(tag)} of ${esc(r.name)}</span></div>
+      <div class="ini-hp">
+        ${sheet ? `<div class="hpbar ${hpClass(m.hp, m.maxHp)}"><i style="width:${pct}%"></i></div>` : ""}
+        <div class="hpn">
+          ${sheet
+            ? `<b>${m.hp ?? 0}</b><s>/${m.maxHp || "—"}</s>${m.tempHp ? `<em>+${m.tempHp}</em>` : ""}
+               <label class="hit-box">
+                 <input class="hit" placeholder="±hp" aria-label="Damage, healing or temporary hit points for ${escQ(m.name)}"
+                   title="12 takes it off · +12 heals · t8 temporary · =40 sets it"
+                   onkeydown="if(event.key==='Enter'){hitMinion('${r.id}',${m.charId},this.value);this.value=''}">
+               </label>`
+            : `<b title="Its hit points on the field are the Grimm Companion's — apply damage there">${
+                m.hp ?? "—"}</b><s> HP</s><i class="sub-own">in the Companion</i>`}
+        </div>
+      </div>
+      <div class="ini-stat ${m.ac == null ? "none" : ""}" title="AC — ${sheet || m.charId ? "from its sheet" : "from its note"}">
+        <b>${m.ac ?? "—"}</b><span>AC</span></div>
+      <div></div>
+      <div class="ini-con">${(m.conditions || []).map(c => `<span class="chip">${esc(c)}</span>`).join("")}</div>
+    </div>`;
+  }).join("")}</div>`;
 }
 
 // ── The turn's four ────────────────────────────────────────
@@ -563,9 +609,10 @@ function trackChips(r) {
         + `. Click to spend one, shift-click to give one back.`)}">
       G ${pips(gr.left, gr.total)}</button>`);
   for (const c of r.counters || [])
-    out.push(`<button class="chip ctr" onclick="bumpCounter('${r.id}','${escQ(c.id)}', event)"
-      title="${escQ(`${c.name}${c.why ? ` — ${c.why}` : ""}. Click to take one off, shift-click to put one back.`)}">
-      ${esc(c.name)} ${c.max ? pips(c.n, c.max) : c.n}</button>`);
+    out.push(`<button class="chip ctr ${c.show ? "shown" : ""}" onclick="bumpCounter('${r.id}','${escQ(c.id)}', event)"
+      title="${escQ(`${c.name}${c.why ? ` — ${c.why}` : ""}. Click to take one off, shift-click to put one back.`
+        + (c.show ? " On the room's screen." : ""))}">
+      ${esc(c.name)} ${c.max ? pips(c.n, c.max) : c.n}${c.show ? `<i class="ctr-eye">👁</i>` : ""}</button>`);
   return out.join("");
 }
 
@@ -1060,6 +1107,31 @@ async function hit(id, raw) {
   push(); draw();
 }
 
+// The same box on a minion's sub-turn (CS-118). Only a minion that IS a sheet takes it — a Servant's
+// hit points on the field are the Grimm Companion's, so its sub-turn has no box at all. Same grammar,
+// same arithmetic, same vitals route a player's own row writes through.
+async function hitMinion(commanderRowId, charId, raw) {
+  const txt = String(raw).trim();
+  if (!txt) return;
+  const m = /^([+=t-]?)\s*(\d+)$/i.exec(txt);
+  if (!m) return toast("Try 12, +12, t8 or =40.");
+  const [, op, digits] = m, n = parseInt(digits, 10);
+  const mn = (resolve().find(r => r.id === commanderRowId)?.minions || [])
+    .find(x => x.charId === charId && x.hpOwner === "sheet");
+  if (!mn) return;
+  const next = op === "t" ? { tempHp: n }
+    : op === "=" ? { hp: n }
+    : op === "+" ? { hp: Math.min(mn.maxHp || n, (mn.hp || 0) + n) }
+    : (() => {
+        const t = Math.min(mn.tempHp || 0, n);
+        return { tempHp: (mn.tempHp || 0) - t, hp: Math.max(0, (mn.hp || 0) - (n - t)) };
+      })();
+  try { await api("PUT", `api/characters/${charId}/vitals`, { vitals: next, note: "initiative board" }); }
+  catch (err) { return toast(err.message); }
+  await pull();
+  draw();
+}
+
 // ── The counters, spent from the row ───────────────────────
 // Click spends, shift-click gives back — one gesture per chip, because mid-fight a second menu to
 // burn a Legendary Resistance is a menu that does not get used and a resistance that gets forgotten.
@@ -1424,6 +1496,9 @@ function openCounters(id) {
         <button class="mini" onclick="setCounter('${escQ(x.id)}',-1)">−</button>
         <span class="ctr-n">${x.n}${x.max ? ` / ${x.max}` : ""}</span>
         <button class="mini" onclick="setCounter('${escQ(x.id)}',1)">+</button>
+        <button class="mini ctr-show ${x.show ? "on" : ""}" onclick="toggleCounterShow('${escQ(x.id)}')"
+          title="${x.show ? "On the room's screen. Click to take it back."
+            : "Yours alone. Click to put it on the room's screen."}">${x.show ? "On the wall" : "Yours"}</button>
         <button class="mini warn" onclick="dropCounter('${escQ(x.id)}')">Remove</button>
       </div>`).join("")
     : `<p class="note">Nothing counted on this one yet.</p>`}
@@ -1437,7 +1512,11 @@ function openCounters(id) {
     <input class="search" id="ctrWhy" style="width:100%;margin-top:8px"
       placeholder="What it means — burned to refuse a save">
     <p class="note">Leave “of” empty for a plain number. On the row, a click takes one off and a
-      shift-click puts one back.</p>`);
+      shift-click puts one back.</p>
+    <p class="note"><b>Yours</b> or <b>on the wall</b>: most of these are your own bookkeeping and
+      start yours. A <b>gauge the party is chasing</b> — a Break Gauge filling, a dragon's breath
+      gathering — belongs on the room's screen, where it sits under the creature's name and goes
+      brass when it is full. <i>A hidden counter is just recharge with extra steps.</i></p>`);
 }
 function addCounter() {
   const c = find(CTR_FOR); if (!c) return;
@@ -1448,8 +1527,20 @@ function addCounter() {
   c.counters = (c.counters || []).concat({
     id: newId(), name, n: Number.isFinite(n) ? n : 0,
     max: Number.isFinite(max) ? max : null, why: el("ctrWhy").value.trim(),
+    // Yours until you say otherwise — see `toggleCounterShow`.
+    show: false,
   });
   push(); draw(); openCounters(CTR_FOR);
+}
+// Whether the ROOM's screen carries this counter. Per counter rather than per creature, because a
+// boss can be holding two at once and they are not the same decision: the gauge the party is
+// filling is the whole point of showing it, and how many of its summons are left to arrive is not.
+function toggleCounterShow(cid) {
+  const c = find(CTR_FOR); if (!c) return;
+  const x = (c.counters || []).find(k => k.id === cid); if (!x) return;
+  x.show = !x.show;
+  push(); draw(); openCounters(CTR_FOR);
+  toast(`${c.name} — ${x.name} ${x.show ? "is on the room's screen." : "is yours again."}`);
 }
 function setCounter(cid, step) {
   const c = find(CTR_FOR); if (!c) return;
@@ -2051,6 +2142,7 @@ function openRoomSettings() {
     ${flag("portraits", "Faces", "a picture per row")}
     ${flag("ac", "Armour Class", "the master switch — monsters are revealed one at a time")}
     ${flag("conditions", "Conditions", "who is frightened, who is prone")}
+    ${flag("counters", "Counters", "the master switch — a gauge is revealed one counter at a time")}
     ${flag("splash", "Splash art", "whose turn it is, in the corner")}
     ${flag("splashNpc", "Monster splash art", "enemies get theirs too")}
     ${flag("stats", "Their numbers", "scores, hit points and slots beside the splash")}
@@ -2063,6 +2155,10 @@ function openRoomSettings() {
     <p class="note">A monster's <b>AC</b> and <b>save DC</b> are revealed one creature at a time:
       click the little AC or DC label under the number on its row. AC starts revealed, a DC starts
       hidden. Turning Armour Class off above hides every monster's at once whatever their rows say.</p>
+    <p class="note">A <b>counter</b> works the same way and starts yours: open <i>Keep count…</i> on
+      the row and press <b>Yours</b> to put that one on the wall. A revealed counter is the gauge the
+      party is chasing — it sits under the creature's name and goes brass when it fills. The switch
+      above takes every one of them back off at a stroke.</p>
     <div class="line" style="margin-top:12px"><b>Drive the table's clock</b>
       <span>write the round onto every sheet</span>
       <button class="mini ${S.clock !== false ? "on" : ""}" onclick="toggleClock()">
@@ -2462,6 +2558,33 @@ function beat(node, cls = "beat") {
   node.classList.add(cls);
 }
 
+// A player's minions on the wall (CS-118): a row each, indented under their commander, with a face
+// (Juan, 2026-12-01: "another row for each minion with indentation below with picture"). They are
+// drawn in the same pass as the commander's own row, so they travel with it round the queue and
+// light with it — they are never places in the order. `fitRoom` measures the list's bottom edge, so
+// a summoned field tightens the density steps exactly as more combatants would.
+// They appear only while their commander's turn is up (Juan, the same day), so the wall never carries
+// six Servants through somebody else's turn. What is in each row the server decided.
+function roomMinionRows(r, { on, later }) {
+  return (r.minions || []).map(m => `
+    <li class="sub ${on ? "with" : ""} ${later ? "later" : ""} ${m.hp && m.hp.hp === 0 ? "down" : ""}">
+      <div class="r-init" aria-hidden="true">↳</div>
+      ${ROOM?.show?.portraits !== false ? `<div class="r-face">${m.img
+        ? `<img src="${escQ(imgSrc(m.img))}" alt="">` : `<span>${m.kind === "servant" ? "◈" : "◉"}</span>`}</div>` : ""}
+      <div class="r-id">
+        <b>${esc(m.name)}</b>
+        <span>${esc([m.elite ? "Elite" : "", m.kind === "servant" ? "Servant" : "minion",
+          m.form ? `${m.form} form` : ""].filter(Boolean).join(" · "))} of ${esc(r.name)}</span>
+        ${m.conditions?.length ? `<span class="cons">${m.conditions.map(esc).join(" · ")}</span>` : ""}
+      </div>
+      <div class="r-hp">
+        ${m.hp ? `<b>${m.hp.hp}${m.hp.max != null ? `<span> / ${m.hp.max}</span>` : "<span> HP</span>"}${
+          m.hp.temp ? `<span> +${m.hp.temp}</span>` : ""}</b>` : ""}
+        ${m.ac != null ? `<span>AC ${m.ac}</span>` : ""}
+      </div>
+    </li>`).join("");
+}
+
 function drawRoom() {
   const v = ROOM || { order: [], round: 0, inCombat: false };
   const moved = v.inCombat && v.turnId !== ROOM_TURN;
@@ -2503,6 +2626,7 @@ function drawRoom() {
         <b>${esc(r.name)}${r.slots > 1 ? ` <i class="r-turnof">turn ${r.slot + 1} of ${r.slots}</i>` : ""}</b>
         ${r.player ? `<span>${esc(r.player)}${r.wounds ? ` · ${r.wounds} Wound${r.wounds > 1 ? "s" : ""}` : ""}</span>` : ""}
         ${r.conditions?.length ? `<span class="cons">${r.conditions.map(esc).join(" · ")}</span>` : ""}
+        ${roomCounters(r)}
         ${roomEcon(r)}
       </div>
       <div class="r-hp">
@@ -2515,12 +2639,30 @@ function drawRoom() {
           [r.ac != null ? `AC ${r.ac}` : "", r.dc != null ? `DC ${r.dc}` : ""]
             .filter(Boolean).map(t => `<span>${t}</span>`).join("")}
       </div>
-    </li>`}`).join("");
+    </li>${// Only while their commander is up (Juan, 2026-12-01: "only show the sub turns when the
+          // main turn is active") — the rest of the round the wall shows the order and nothing else.
+          r.id === v.turnId && v.inCombat ? roomMinionRows(r, { on: true, later: false }) : ""}`}`).join("");
   el("roomFoot").textContent = v.order.length
     ? "Once Upon a Star ★ — this screen follows the DM's board."
     : "";
   drawSplash(v, turn);
   fitRoom();
+}
+
+// A gauge the room is meant to be watching: a Break Gauge filling, a dragon's breath gathering,
+// charges left on the thing holding the ceiling up. Only what the DM has revealed on the row ever
+// reaches this screen, so there is nothing to withhold here — the list is either empty or it is the
+// thing the table is chasing, and it is drawn loudly on purpose.
+//
+// Pips while there are few enough to read from across a room, a number once there are not: the same
+// rule, and the same helper, the DM's own chips use. A FULL gauge takes the brass, because "it's
+// full" is the one state the table has to notice without being told twice.
+function roomCounters(r) {
+  const list = r.counters || [];
+  if (!list.length) return "";
+  return `<span class="r-ctrs">${list.map(c => `<i class="${
+    c.max != null && c.n >= c.max ? "full" : ""}"><b>${esc(c.name)}</b><span>${
+    c.max != null ? pips(c.n, c.max) : c.n}</span></i>`).join("")}</span>`;
 }
 
 // What is left of a creature's turn, on the room's own screen. Nothing here is clickable — it is

@@ -7,8 +7,8 @@
 import * as rules from "./rules.js";
 import * as store from "./store.js";
 import { state, derived, mutate } from "./store.js";
-import { renderAll, targetLabel, MOD_TARGETS, ACCENTS, PORTRAITS, portraitUrl, fullArtUrl,
-  portraitOf, ACTION_COST, toggleHtml, TAB_ORDER } from "./view.js";
+import { renderAll, targetLabel, MOD_TARGETS, bundleEffectSays, ACCENTS, PORTRAITS, portraitUrl,
+  fullArtUrl, portraitOf, ACTION_COST, toggleHtml, tabOrder, isServant } from "./view.js";
 import * as compendium from "./compendium.js";
 import * as ephemer from "./ephemer.js";
 import * as vault from "./vault.js";
@@ -106,7 +106,10 @@ document.addEventListener("submit", e => {
 // Number keys switch the centre tab, the way the Grimm Companion's do.
 document.addEventListener("keydown", e => {
   if (e.target.matches("input, textarea, select")) return;
-  if (e.key >= "1" && e.key <= String(TAB_ORDER.length)) showTab(TAB_ORDER[+e.key - 1]);
+  // The tabs this sheet actually HAS — a Servant has four fewer, so "5" must mean the fifth tab you
+  // can see, not the fifth tab a player character would have (CS-115).
+  const order = tabOrder();
+  if (e.key >= "1" && e.key <= String(order.length)) showTab(order[+e.key - 1]);
 });
 
 // Switching tabs, in one place, because the two that hold Ephemer's own systems have to fetch what
@@ -115,8 +118,15 @@ document.addEventListener("keydown", e => {
 function showTab(id) {
   if (!id) return;
   state.view = id;
-  if (id === "arts" || id === "grimm") ephemer.ensure().catch(() => {});
-  if (id === "grimm") ephemer.refreshLive();      // spent in the Companion while this tab sat open
+  // Minions needs the same fetch the Grimm tab does: half that tab is the Servant roster, which is
+  // named from `grimmData` and whose live state is `grimmSouls` — without it the Servants card has
+  // no Grimm to belong to and silently draws nothing at all.
+  // Never on a Servant's sheet (CS-115): `ensure` fetches nine ACCOUNT-scoped endpoints, which on
+  // Catrin's sheet would be Salomon's Cognitions and Grimm. The tabs that need it are hidden there
+  // anyway; this is the second lock on the same door.
+  if (!isServant() && (id === "arts" || id === "grimm" || id === "minions"))
+    ephemer.ensure().catch(() => {});
+  if (id === "grimm" && !isServant()) ephemer.refreshLive();   // spent in the Companion while this tab sat open
   renderAll();
 }
 
@@ -269,11 +279,58 @@ const ACTS = {
   // ── switching, making and saving ──
   pick: el => {
     popAt(el, `<div class="pop-h"><b>Your characters</b></div>
-      <div class="pop-b list">${state.list.map(c => `
-        <button class="listrow ${c.id === state.current.id ? "on" : ""}" data-act="pick-one" data-id="${c.id}">
-          <b>${esc(c.name)}</b><span>Lv ${c.level}</span></button>`).join("")}</div>
-      <div class="pop-f"><button class="btn sm" data-act="pick-new">New character</button></div>`,
+      <div class="pop-b list">${state.list.map(c => {
+        // A minion is in this list because you still have to be able to open it — but it is said
+        // whose it is, or an account running six souls as sheets becomes seven equal names with no
+        // way to tell the commander from the commanded (CS-113).
+        const owner = c.ownerCharacterId
+          ? state.list.find(x => x.id === c.ownerCharacterId) : null;
+        return `<button class="listrow ${c.id === state.current.id ? "on" : ""}${
+          c.ownerCharacterId ? " minion" : ""}" data-act="pick-one" data-id="${c.id}">
+          <b>${esc(c.name)}</b><span>${owner ? `minion of ${esc(owner.name)}` : `Lv ${c.level}`}</span>
+          </button>`; }).join("")}</div>
+      <div class="pop-f"><button class="btn sm" data-act="pick-new">New character</button>
+        <button class="btn sm" data-act="char-archived">Archived…</button>
+        <button class="btn sm" data-act="char-archive" data-id="${state.current.id}"
+          title="Put ${esc(state.current.name)} away — nothing is deleted">Archive ${esc(state.current.name)}</button></div>`,
       { pin: true, key: "pick" });
+  },
+  // ── archive and restore (CS-117) ──
+  // Archived is never deleted: the row, its history and its soul's link all stay, and Restore gives
+  // the same sheet back. The confirm says what goes with it, because a commander takes its minions.
+  "char-archive": el => {
+    closePop(true);
+    const c = state.list.find(x => x.id === Number(el.dataset.id));
+    if (!c) return;
+    const minions = state.list.filter(x => x.ownerCharacterId === c.id);
+    const servant = state.list.find(x => x.id === c.id)?.servantSoul;
+    dialog(`Archive ${c.name}?`, `
+      <p>${esc(c.name)} leaves your character list and stops counting toward the limit of 24.
+        <b>Nothing is deleted</b> — <b>Archived…</b> in the character picker brings it back as it was.</p>
+      ${minions.length ? `<p><b>Its ${minions.length} minion${minions.length === 1 ? "" : "s"} go${
+        minions.length === 1 ? "es" : ""} with it</b> — ${minions.map(m => esc(m.name)).join(", ")} —
+        and come${minions.length === 1 ? "s" : ""} back when it is restored.</p>` : ""}
+      ${servant ? `<p>It is a Servant's sheet. The soul stays on your roster; while the sheet is put
+        away the Companion reads the soul's numbers from its note again.</p>` : ""}`,
+      { footer: `<button class="btn" data-act="dlg-close">Cancel</button>
+        <button class="btn pri" id="archGo">Archive</button>` });
+    document.getElementById("archGo").onclick = () => {
+      closeDialog();
+      store.archiveCharacter(c.id)
+        .then(r => toast(r.count > 1 ? `${c.name} and ${r.count - 1} minion${r.count === 2 ? "" : "s"} archived.`
+          : `${c.name} archived.`))
+        .catch(err => toast(err.message));
+    };
+  },
+  "char-archived": () => { closePop(true); archivedDialog(); },
+  "char-restore": el => {
+    const id = Number(el.dataset.id);
+    store.restoreCharacter(id)
+      .then(r => {
+        toast(r.count > 1 ? `Restored, with ${r.count - 1} minion${r.count === 2 ? "" : "s"}.` : "Restored.");
+        if (document.getElementById("dlg")?.open && document.getElementById("archList")) archivedDialog();
+      })
+      .catch(err => toast(err.message));
   },
   "pick-one": el => { closePop(true); store.select(+el.dataset.id).catch(err => toast(err.message)); },
   "pick-new": () => {
@@ -969,6 +1026,86 @@ const ACTS = {
   "mod-del": el => mutate(s => {
     s.modifiers = s.modifiers.map(m => m.id === el.dataset.id ? { ...m, active: false } : m);
   }),
+
+  // ── minions (CS-113) ──
+  // Both of these are relations the server owns, so neither goes through `mutate`: they land at
+  // once and the list is re-read, which is also what makes a refusal visible instead of drawn over.
+  "minion-add": () => minionAddDialog(),
+  "minion-free": el => {
+    const id = Number(el.dataset.id);
+    const c = (state.list || []).find(x => x.id === id);
+    store.setOwnerCharacter(id, null)
+      .then(() => toast(`${c?.name || "That character"} answers to nobody now.`))
+      .catch(err => toast(err.message));
+  },
+  // Give a soul its own sheet (CS-115). Seeded on the server from the soul's vault note, then opened —
+  // the player asked for a sheet, so the sheet is what they should be looking at next.
+  "soul-sheet": el => {
+    const g = ephemer.myGrimm();
+    if (!g) return;
+    store.giveSoulSheet(g.id, el.dataset.id)
+      .then(c => { toast(`${c.name} has a sheet of its own.`); return store.select(c.id); })
+      .catch(err => toast(err.message));
+  },
+  // A commander moves their own Servant one level (CS-116). The server holds the cap and words the
+  // refusal; the button is disabled at the cap already, so a refusal here is a stale page.
+  "servant-level": el => {
+    const c = state.current;
+    if (!c) return;
+    const to = c.level + (el.dataset.dir === "down" ? -1 : 1);
+    store.setServantLevel(c.id, to)
+      .then(r => toast(`${r.name} is level ${r.level} — CR ${rules.adventurerCr(r.level)}.`))
+      .catch(err => toast(err.message));
+  },
+  // Every Servant at once (CS-119). The confirm names them and says which will be assigned here first,
+  // because a press that quietly reassigned six souls would be a surprise even when it is the point.
+  "soul-sheet-all": () => {
+    const g = ephemer.myGrimm(), me = state.current;
+    if (!g || !me) return;
+    const bag = state.grimmSouls?.grimms?.[g.id] || {};
+    const names = Object.fromEntries((g.servants || []).map(s => ["vault:" + String(s.name).toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""), s.name]));
+    const nameOf = k => names[k] || bag[k]?.edits?.name || k;
+    const mine = Object.entries(bag).filter(([, v]) => !v.sheetId && v.characterId === me.id).map(([k]) => nameOf(k));
+    const loose = Object.entries(bag).filter(([, v]) => !v.sheetId && v.characterId == null).map(([k]) => nameOf(k));
+    dialog(`Give ${mine.length + loose.length} Servant${mine.length + loose.length === 1 ? "" : "s"} a sheet`, `
+      <p>Each gets its own character sheet, seeded from its note — scores, AC, maximum HP, speed and hit
+        dice, with the rest of the note in <b>Notes</b>. Each sheet answers to <b>${esc(me.name)}</b>.</p>
+      ${mine.length ? `<p><b>Already yours:</b> ${mine.map(esc).join(", ")}</p>` : ""}
+      ${loose.length ? `<p><b>Not yet assigned — these will answer to ${esc(me.name)} too:</b> ${loose.map(esc).join(", ")}</p>` : ""}
+      <p class="hint">Summoning, the Elite and hit points on the field stay in the Companion.</p>`,
+      { footer: `<button class="btn" data-act="dlg-close">Cancel</button>
+        <button class="btn pri" id="sheetAllGo">Give them sheets</button>` });
+    document.getElementById("sheetAllGo").onclick = () => {
+      closeDialog();
+      store.giveAllSoulSheets(g.id, me.id)
+        .then(r => toast(`${r.made.length} sheet${r.made.length === 1 ? "" : "s"} made${
+          r.skipped.length ? ` — ${r.skipped.length} skipped: ${r.skipped.map(s => s.error).join(" ")}` : "."}`))
+        .catch(err => toast(err.message));
+    };
+  },
+  "soul-link": el => {
+    const g = ephemer.myGrimm();
+    if (!g) return;
+    const to = el.dataset.to ? Number(el.dataset.to) : null;
+    store.linkSoul(g.id, el.dataset.id, to)
+      .then(() => toast(to ? `Assigned to ${ch().name || "this character"}.` : "Unassigned."))
+      .catch(err => toast(err.message));
+  },
+
+  // ── bundles: several effects under one name (CS-112) ──
+  // Nothing here is a new store. A bundle's rows ARE modifiers and defences, so applying one writes
+  // the two arrays that already hold them and ending one takes those same rows back — which is why
+  // a bundle expires on a confirmed round, ends with combat and shows in every breakdown without
+  // one line of code asking it to.
+  "bundle-open": () => bundleDialog(),
+  "bundle-end": el => {
+    const c = ch();
+    const b = rules.liveBundles(c).find(x => x.group === el.dataset.id);
+    const next = rules.endBundle(c, el.dataset.id);
+    mutate(s => { s.modifiers = next.modifiers; s.defences = next.defences; });
+    toast(b ? `${b.name} — ${b.count} effect${b.count === 1 ? "" : "s"} ended.` : "Ended.");
+  },
 
   // ── what another player's seal is doing to you ──
   // None of these touch the sheet: the rows are the server's, and a × here asks it to end one.
@@ -2601,6 +2738,250 @@ function modifierDialog() {
   };
 }
 
+// ── making one of your sheets a minion of another (CS-113) ──────────────
+// Only the characters that CAN be offered are: not this one, not one that already answers to
+// somebody, and not one that commands minions itself. Those are the same three refusals the route
+// enforces — offered up front rather than explained after a click, because a disabled row you can
+// see the reason for beats an error you had to earn.
+// The archived list (CS-117). A minion archived with its commander is listed under it and restored
+// by restoring the commander — its own Restore would be refused while the commander is away, so it
+// is not offered one.
+async function archivedDialog() {
+  let rows;
+  try { rows = await store.archivedCharacters(); } catch (err) { return toast(err.message); }
+  const away = new Set(rows.map(r => r.id));
+  const top = rows.filter(r => r.ownerCharacterId == null || !away.has(r.ownerCharacterId));
+  const under = id => rows.filter(r => r.ownerCharacterId === id);
+  const row = (r, sub) => `<div class="mn${sub ? " dim" : ""}">
+      <b>${sub ? "↳ " : ""}${esc(r.name)}</b>
+      <span>${r.servant ? "Servant · " : r.ownerCharacterId != null ? "minion · " : ""}level ${r.level}</span>
+      ${sub ? `<i>comes back with its commander</i>`
+        : `<button class="btn sm" data-act="char-restore" data-id="${r.id}">Restore</button>`}
+    </div>`;
+  dialog("Archived characters", rows.length ? `<div class="mnl" id="archList">${top.map(r =>
+      row(r) + under(r.id).map(m => row(m, true)).join("")).join("")}</div>
+    <p class="hint">Restoring a character brings its minions back with it.</p>`
+    : `<p class="hint" id="archList">Nothing archived. <b>Archive</b> in the character picker puts a
+        character away without deleting it.</p>`);
+}
+
+function minionAddDialog() {
+  const me = state.current;
+  const mine = state.list || [];
+  const commanders = new Set(mine.map(c => c.ownerCharacterId).filter(Boolean));
+  const free = mine.filter(c =>
+    c.id !== me.id && c.ownerCharacterId == null && !commanders.has(c.id));
+  if (!free.length)
+    return toast("No other character of yours is free to become a minion.");
+
+  dialog(`Minions of ${me.name}`, `
+    <p class="hint">A minion keeps its own full sheet — its own scores, rolls, gear and effects.
+      Being one means it <b>answers to ${esc(me.name)}</b>, that it is kept off the party roster,
+      and that only <b>${esc(me.name)}</b>'s seals can reach it.</p>
+    <div class="mnl">${free.map(c => `
+      <div class="mn">
+        <b>${esc(c.name)}</b>
+        <span>level ${c.level}</span>
+        <button class="btn sm pri" type="button" data-mn-pick="${c.id}">Assign</button>
+      </div>`).join("")}</div>
+    <p class="hint">It can be set free again at any time, from this tab or from its own.</p>`);
+
+  document.querySelectorAll("[data-mn-pick]").forEach(b => b.onclick = () => {
+    const id = Number(b.dataset.mnPick);
+    const name = mine.find(c => c.id === id)?.name || "That character";
+    closeDialog();
+    store.setOwnerCharacter(id, me.id)
+      .then(() => toast(`${name} answers to ${me.name}.`))
+      .catch(err => toast(err.message));
+  });
+}
+
+// ── several effects under one name ──────────────────────────────────────
+// A Rage is six rows in two stores behind two dialogs, and one of the six — advantage — could not
+// be written at all before CS-112. This is the one press that puts all of them on, and the saved
+// shape that means it is one press next time too.
+//
+// WHAT THIS DIALOG IS NOT. It is not a new kind of effect and it keeps no state of its own: a
+// bundle becomes ordinary `modifiers` and `defences` rows stamped with one `group`, so the round
+// clock, the breakdowns, End combat and the × on each individual row all go on working untouched.
+// See the BUNDLES section in rules.js.
+const BUNDLE_DUR = [["", "Until I remove it"], ["1", "1 round"], ["2", "2 rounds"],
+  ["3", "3 rounds"], ["10", "10 rounds (1 minute)"], ["100", "100 rounds (10 minutes)"]];
+
+// Put one on. The group id is made HERE rather than in the engine so `bundleRows` stays pure and a
+// test can pin what it produces.
+function applyBundleNow(bundle) {
+  const b = rules.cleanBundle(bundle);
+  if (!b) return toast("A bundle needs a name and at least one effect that works.");
+  const rows = rules.bundleRows(ch(), b, `bnd:${uid()}`, uid);
+  mutate(s => {
+    s.modifiers = [...(s.modifiers || []), ...rows.modifiers];
+    // ⚠️ `ownDefenceRecords`, never `defenceRecords` — an item's defence written back here would
+    // survive the armour coming off, which is the exact failure CS-104 exists to end. Same guard
+    // Next round and End combat use.
+    s.defences = [...rules.ownDefenceRecords(s), ...rows.defences];
+  });
+  const n = rows.modifiers.length + rows.defences.length;
+  toast(`${b.name} — ${n} effect${n === 1 ? "" : "s"} on.`);
+  return true;
+}
+
+function bundleDialog() {
+  // A working copy: nothing is written until Apply or Save, so a bundle can be built up and
+  // abandoned — the same bargain the item dialog's effect list makes.
+  const d = { name: "", rounds: 10, effects: [{ kind: "modifier", target: "ac", amount: 1 }] };
+  let dlg = null;
+
+  const saved = () => rules.cleanBundles(ch().bundles);
+
+  // Read the controls back into `d`. Called before every redraw, or the rows that were not touched
+  // lose what was typed in them.
+  const collect = () => {
+    const g = id => document.getElementById(id);
+    if (g("bndName")) d.name = g("bndName").value;
+    if (g("bndDur")) d.rounds = g("bndDur").value ? Number(g("bndDur").value) : null;
+    d.effects = d.effects.map((e, i) => {
+      const pick = sel => dlg?.querySelector(`[data-${sel}="${i}"]`)?.value;
+      const kind = pick("bk") || e.kind;
+      if (kind === "defence")
+        return { kind, dtype: pick("bd") || e.dtype || "slashing",
+                 standing: pick("bs") || e.standing || "resistant" };
+      const target = pick("bt") || e.target || "ac";
+      if (kind === "advantage") return { kind, target };
+      const from = pick("bf") ?? e.from ?? "";
+      return from
+        ? { kind: "modifier", target, from, times: Number(pick("bx") ?? e.times) || 1 }
+        : { kind: "modifier", target, amount: Number(pick("ba") ?? e.amount) || 0 };
+    });
+  };
+
+  const targetOpts = v => rules.MOD_TARGET_IDS.map(id =>
+    `<option value="${esc(id)}"${id === v ? " selected" : ""}>${esc(targetLabel(id))}</option>`).join("");
+
+  const rowHtml = (e, i) => {
+    const kindSel = `<select class="txt" data-bk="${i}" aria-label="What kind">${
+      rules.BUNDLE_EFFECT_KINDS.map(k =>
+        `<option value="${k.id}"${k.id === e.kind ? " selected" : ""}>${esc(k.name)}</option>`).join("")}</select>`;
+    const x = `<button class="x" type="button" data-bx-del="${i}" aria-label="Remove this line">×</button>`;
+
+    if (e.kind === "defence")
+      return `<div class="bnd-r">${kindSel}
+        <select class="txt" data-bd="${i}" aria-label="Damage type">${rules.DAMAGE_TYPES.map(t =>
+          `<option value="${t.id}"${t.id === e.dtype ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+        <select class="txt" data-bs="${i}" aria-label="How it lands">${rules.DEFENCE_STANDINGS.map(s =>
+          `<option value="${s.id}"${s.id === e.standing ? " selected" : ""}>${esc(s.name)}</option>`).join("")}</select>
+        ${x}</div>`;
+
+    if (e.kind === "advantage")
+      return `<div class="bnd-r">${kindSel}
+        <select class="txt" data-bt="${i}" aria-label="On what">${targetOpts(e.target)}</select>${x}</div>`;
+
+    return `<div class="bnd-r">${kindSel}
+      <select class="txt" data-bt="${i}" aria-label="What it changes">${targetOpts(e.target)}</select>
+      <select class="txt" data-bf="${i}" aria-label="By how much">
+        <option value="">a flat number</option>
+        ${rules.DERIVE_FROM.map(f =>
+          `<option value="${f.id}"${f.id === e.from ? " selected" : ""}>my ${esc(f.name)}</option>`).join("")}
+      </select>
+      ${e.from
+        ? `<select class="txt" data-bx="${i}" aria-label="How many times">${rules.DERIVE_TIMES.map(t =>
+            `<option value="${t.value}"${t.value === (e.times || 1) ? " selected" : ""}>${
+              esc(t.name ? `${t.name} it` : "just it")}</option>`).join("")}</select>`
+        : `<input class="txt" type="number" data-ba="${i}" value="${e.amount ?? 1}" min="-30" max="30"
+             aria-label="How much">`}
+      ${x}</div>`;
+  };
+
+  const draw = () => {
+    const list = saved();
+    dlg = dialog("Bundles", `
+      ${list.length ? `<div class="zone-h sm"><h4>Saved</h4></div>
+        <div class="bnd-saved">${list.map(b => `
+          <div class="bnd-s">
+            <b>${esc(b.name)}</b>
+            <span title="${esc(b.effects.map(bundleEffectSays).join(" · "))}">${
+              esc(b.effects.map(bundleEffectSays).join(" · "))}</span>
+            <i>${b.rounds == null ? "until removed" : `${b.rounds}r`}</i>
+            <button class="btn sm pri" type="button" data-bnd-use="${esc(b.id)}">Apply</button>
+            <button class="x" type="button" data-bnd-del="${esc(b.id)}"
+              aria-label="Forget this bundle">×</button></div>`).join("")}
+        </div>`
+      : `<p class="hint">None saved yet. Build one below and press <b>Save &amp; apply</b> — it will
+          be here next time, and a Rage becomes one press.</p>`}
+
+      <div class="zone-h sm"><h4>Build one</h4></div>
+      <form class="fields" id="bndF">
+        <label>Called<input class="txt" id="bndName" maxlength="40" value="${esc(d.name)}"
+          placeholder="Rage, Hysteria of Demised, Bless…"></label>
+        <label>For how long<select class="txt" id="bndDur">${BUNDLE_DUR.map(([v, t]) =>
+          `<option value="${v}"${(v === "" ? d.rounds == null : Number(v) === d.rounds)
+            ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+        <div class="bnd-rows">${d.effects.map(rowHtml).join("")}</div>
+        ${d.effects.length < rules.BUNDLE_EFFECTS_MAX
+          ? `<button class="btn sm" type="button" id="bndAdd">+ Add a line</button>` : ""}
+        <div class="acct-row">
+          <button class="btn pri" type="submit">Save &amp; apply</button>
+          <button class="btn sm" type="button" id="bndOnce">Apply once</button>
+        </div>
+      </form>
+      <p class="hint">Every line lands as an ordinary effect on your sheet, so each one still shows
+        in its own breakdown and counts down with the round. What the bundle adds is the two ends:
+        they arrive together, and <b>one × takes all of them back</b>.</p>
+      <p class="hint"><b>Apply once</b> puts it on without keeping it. <b>Save &amp; apply</b> also
+        remembers it, so next time it is one press from the list above.</p>`, { wide: true });
+
+    dlg.querySelectorAll("[data-bk]").forEach(s => s.onchange = () => {
+      collect();
+      // Changing the kind rebuilds that line's controls, so its old fields are dropped rather than
+      // carried into a shape that has no use for them.
+      const i = Number(s.dataset.bk);
+      d.effects[i] = s.value === "defence" ? { kind: "defence", dtype: "slashing", standing: "resistant" }
+        : s.value === "advantage" ? { kind: "advantage", target: d.effects[i].target || "ac" }
+        : { kind: "modifier", target: d.effects[i].target || "ac", amount: 1 };
+      draw();
+    });
+    // Choosing a source swaps the number box for a multiplier, so the row is redrawn.
+    dlg.querySelectorAll("[data-bf]").forEach(s => s.onchange = () => { collect(); draw(); });
+    dlg.querySelectorAll("[data-bx-del]").forEach(b => b.onclick = () => {
+      collect(); d.effects.splice(Number(b.dataset.bxDel), 1); draw();
+    });
+    dlg.querySelectorAll("[data-bnd-use]").forEach(b => b.onclick = () => {
+      const pick = saved().find(x => x.id === b.dataset.bndUse);
+      if (pick && applyBundleNow(pick)) closeDialog();
+    });
+    dlg.querySelectorAll("[data-bnd-del]").forEach(b => b.onclick = () => {
+      const id = b.dataset.bndDel;
+      const gone = saved().find(x => x.id === id);
+      mutate(s => { s.bundles = saved().filter(x => x.id !== id); });
+      toast(`${gone?.name || "That bundle"} — forgotten. Anything it has on you stays until you end it.`);
+      draw();
+    });
+    const add = document.getElementById("bndAdd");
+    if (add) add.onclick = () => {
+      collect(); d.effects.push({ kind: "modifier", target: "ac", amount: 1 }); draw();
+    };
+    document.getElementById("bndOnce").onclick = () => {
+      collect();
+      if (applyBundleNow(d)) closeDialog();
+    };
+    document.getElementById("bndF").onsubmit = ev => {
+      ev.preventDefault();
+      collect();
+      const b = rules.cleanBundle({ ...d, id: `b:${uid()}` });
+      if (!b) return toast("A bundle needs a name and at least one effect that works.");
+      // Saved by NAME: building "Rage" again replaces the Rage that is there rather than leaving two
+      // in the list, which is what a player means by doing it twice.
+      mutate(s => {
+        const keep = saved().filter(x => x.name.toLowerCase() !== b.name.toLowerCase());
+        s.bundles = [...keep, b].slice(-rules.BUNDLES_MAX);
+      });
+      if (applyBundleNow(b)) closeDialog();
+    };
+  };
+
+  draw();
+}
+
 // ── taking what a seal offered ──────────────────────────────────────────
 // Healing and temporary hit points are the two kinds that are NOT merged from outside the sheet:
 // they are one-time, so they land in the player's own JSON, written by the player's own client.
@@ -2788,6 +3169,10 @@ function restDialog(kind) {
       // Companion to refill the Servant charges that a short rest refills, which is its own rule.
       // Either way the Companion finishes its half when it next reads the stamp this leaves.
       toast(said);
+      // ⚠️ NOT on a Servant's sheet (CS-115). `grimmRest` acts on the logged-in ACCOUNT's Grimm, so
+      // Catrin taking a long rest would have restored Salomon's Grimm Slots and stamped his rest —
+      // a free day of slots bought by a Servant's sheet. A soul has no Grimm of its own to rest.
+      if (isServant()) return;
       ephemer.grimmRest(real).then(done => {
         if (!done) return;
         toast(done.kind === "long"
